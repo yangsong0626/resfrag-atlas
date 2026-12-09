@@ -13,7 +13,11 @@ from rich.table import Table
 
 from resfrag.config import PipelineConfig
 from resfrag.db.aggregate import build_sqlite_database
-from resfrag.etl.pipeline import prefetch_ccds_for_mmcifs, run_etl_pipeline
+from resfrag.etl.pipeline import (
+    prefetch_ccds_for_mmcifs,
+    run_etl_pipeline,
+    run_streaming_etl_pipeline,
+)
 from resfrag.fetch.ccd_cache import build_bulk_ccd_index, download_components_cif
 from resfrag.fetch.rcsb_client import (
     download_mmcifs,
@@ -95,6 +99,82 @@ def etl(
     console.print(
         f"[bold green]ETL complete[/bold green]: {summary.processed_pdbs} PDBs processed, "
         f"{summary.total_rows:,} interaction-fragment rows written across {summary.parquet_files_written} parquet shard(s)."
+    )
+
+
+@app.command("stream-etl")
+def stream_etl(
+    config: Path = typer.Option(Path("configs/full_rcsb.yaml"), "--config", "-c"),
+    max_entries: Optional[int] = typer.Option(None, "--max-entries", help="Cap PDB entries (None = all qualifying RCSB)"),
+    diverse_per_cluster: bool = typer.Option(
+        True,
+        "--diverse-per-cluster/--no-diverse-per-cluster",
+        help="When capping max_entries, sample 1 sharpest PDB per 30% sequence cluster first",
+    ),
+    scratch_dir: Path = typer.Option(Path("/tmp/resfrag_mmcif_batch"), "--scratch-dir"),
+    shard_index: int = typer.Option(0, "--shard-index"),
+    num_shards: int = typer.Option(1, "--num-shards"),
+    workers: Optional[int] = typer.Option(None, "--workers", "-w"),
+    batch_size: Optional[int] = typer.Option(None, "--batch-size", "-b"),
+    keep_mmcifs: bool = typer.Option(False, "--keep-mmcifs", help="Keep downloaded mmCIF files instead of deleting per batch"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Colab/Cloud streaming ETL: download batch -> process -> write Parquet -> delete mmCIFs.
+
+    Ideal for Google Colab + Google Drive: keeps local disk usage under ~500 MB while
+    safely checkpointing every batch to durable storage for automatic resume after disconnects.
+    """
+    _setup_logging(verbose)
+    cfg = PipelineConfig.from_yaml(config)
+    if max_entries is not None:
+        cfg.fetch.max_entries = max_entries
+    if workers is not None:
+        cfg.etl.workers = workers
+    if batch_size is not None:
+        cfg.etl.batch_size = batch_size
+    cfg.ensure_dirs()
+
+    # 1. Ensure bulk zero-HTTP CCD SQLite index exists
+    if not cfg.paths.ccd_index_db.exists():
+        cif_path = cfg.paths.ccd_index_db.parent / "components.cif.gz"
+        if not cif_path.exists():
+            download_components_cif(cif_path)
+        n_ccd = build_bulk_ccd_index(cif_path, cfg.paths.ccd_index_db)
+        console.print(f"[green]Built bulk CCD index ({n_ccd:,} ligands)[/green] -> {cfg.paths.ccd_index_db}")
+        if not keep_mmcifs and cif_path.exists():
+            cif_path.unlink(missing_ok=True)
+
+    # 2. Ensure sequence clusters & target PDB ID list exist (cached on durable drive for resume!)
+    cluster_map: dict[str, int] = {}
+    if cfg.fetch.use_rcsb_clusters:
+        download_sequence_clusters(cfg.paths.clusters_file, identity=cfg.fetch.cluster_identity)
+        cluster_map = load_pdb_cluster_map(cfg.paths.clusters_file)
+
+    id_list_path = cfg.paths.data_dir / "selected_pdb_ids.txt"
+    if id_list_path.exists() and id_list_path.stat().st_size > 10:
+        pdb_ids = [ln.strip().upper() for ln in id_list_path.read_text().splitlines() if ln.strip()]
+        console.print(f"[green]Resuming with cached target list[/green]: {len(pdb_ids):,} PDB entries ({id_list_path})")
+    else:
+        pdb_ids = query_rcsb_ligand_entries(
+            cfg.fetch,
+            cluster_map=cluster_map,
+            diverse_per_cluster=diverse_per_cluster,
+        )
+        id_list_path.write_text("\n".join(pdb_ids) + "\n", encoding="utf-8")
+        console.print(f"[green]Selected {len(pdb_ids):,} PDB entries[/green] -> {id_list_path}")
+
+    # 3. Stream batches cleanly
+    summary = run_streaming_etl_pipeline(
+        cfg=cfg,
+        pdb_ids=pdb_ids,
+        scratch_mmcif_dir=scratch_dir,
+        shard_index=shard_index,
+        num_shards=num_shards,
+        cleanup_batch_files=not keep_mmcifs,
+    )
+    console.print(
+        f"[bold green]Streaming ETL complete[/bold green]: {summary.processed_pdbs:,} PDBs processed, "
+        f"{summary.total_rows:,} rows written across {summary.parquet_files_written} new parquet shard(s)."
     )
 
 

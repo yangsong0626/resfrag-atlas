@@ -6,12 +6,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 import gemmi
+import httpx
 import numpy as np
 from rdkit import Chem
 
 from resfrag.data.amino_acids import AMINO_ACID_CHEM, BACKBONE_ATOMS
 from resfrag.etl.structure_prep import _map_ccd_to_3d, _residue_heavy_atoms, normalize_ligand_ph74
 from resfrag.fetch.ccd_cache import CCDCache
+from resfrag.fetch.rcsb_client import RCSB_MMCIF_URL
 
 _INTERACTION_COLORS: dict[str, str] = {
     "HBD": "#facc15",               # yellow
@@ -265,15 +267,32 @@ def build_real_pdb_3d_scene(
     ccd_dir: Path,
     ccd_index_db: Optional[Path] = None,
     pocket_radius: float = 5.5,
+    fetch_if_missing: bool = True,
 ) -> Optional[dict[str, Any]]:
-    """Extract real crystal coordinates for target residue, ligand (with fragment highlight), pocket, and dashes."""
+    """Extract real crystal coordinates for target residue, ligand (with fragment highlight), pocket, and dashes.
+
+    If `{PDB_ID}.cif.gz` is not cached locally (e.g. when using a standalone Colab-built `resfrag_full.sqlite`),
+    lazily fetches that single structure (~100 KB) from RCSB and caches it into `mmcif_dir`.
+    """
     pdb_u = pdb_id.upper()
     cif_path = mmcif_dir / f"{pdb_u}.cif.gz"
     if not cif_path.exists():
         alt_cif = mmcif_dir / f"{pdb_u}.cif"
         if alt_cif.exists():
             cif_path = alt_cif
-        else:
+        elif fetch_if_missing:
+            try:
+                mmcif_dir.mkdir(parents=True, exist_ok=True)
+                url = RCSB_MMCIF_URL.format(pdb_id=pdb_u)
+                with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+                    resp = client.get(url)
+                    if resp.status_code == 200 and len(resp.content) > 256:
+                        tmp = cif_path.with_suffix(".gz.tmp")
+                        tmp.write_bytes(resp.content)
+                        tmp.replace(cif_path)
+            except Exception:
+                return None
+        if not cif_path.exists():
             return None
 
     try:
@@ -325,7 +344,7 @@ def build_real_pdb_3d_scene(
 
     # 3. Map ligand onto exact CCD RDKit Mol for crisp bond orders & fragment highlighting
     ccd_cache = CCDCache(ccd_dir, index_db=ccd_index_db)
-    ccd_mol = ccd_cache.get_mol(ligand_ccd, fetch_if_missing=False)
+    ccd_mol = ccd_cache.get_mol(ligand_ccd, fetch_if_missing=fetch_if_missing)
     lig_mol: Optional[Chem.Mol] = None
     ligand_sdf: Optional[str] = None
     frag_sdf: Optional[str] = None

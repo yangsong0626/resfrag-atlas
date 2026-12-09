@@ -235,3 +235,108 @@ def run_etl_pipeline(
         total_rows=total_rows,
         parquet_files_written=files_written,
     )
+
+
+def run_streaming_etl_pipeline(
+    cfg: PipelineConfig,
+    pdb_ids: list[str],
+    scratch_mmcif_dir: Path,
+    shard_index: int = 0,
+    num_shards: int = 1,
+    cleanup_batch_files: bool = True,
+) -> ETLRunSummary:
+    """Colab/Cloud-friendly streaming ETL: download batch -> ETL -> write Parquet -> delete mmCIFs.
+
+    Keeps ephemeral disk usage under ~500 MB even when scanning all 120,000+ RCSB PDB entries,
+    while persisting Parquet shards and `processed_pdbs.txt` checkpoints to durable storage
+    (e.g. Google Drive or S3/GCS mount) after every batch for instant resume on disconnect.
+    """
+    from resfrag.fetch.rcsb_client import download_mmcifs
+
+    cfg.ensure_dirs()
+    scratch_mmcif_dir.mkdir(parents=True, exist_ok=True)
+
+    target_ids = [pid.upper() for pid in pdb_ids]
+    if num_shards > 1:
+        target_ids = [pid for i, pid in enumerate(target_ids) if i % num_shards == shard_index]
+
+    done = _load_checkpoint(cfg.paths.checkpoint_file)
+    todo = [pid for pid in target_ids if pid not in done]
+    logger.info(
+        "Streaming ETL shard %d/%d: %d total PDBs, %d already checkpointed, %d remaining",
+        shard_index, num_shards, len(target_ids), len(target_ids) - len(todo), len(todo),
+    )
+    if not todo:
+        return ETLRunSummary(processed_pdbs=0, total_rows=0, parquet_files_written=0)
+
+    batch_size = cfg.etl.batch_size
+    total_rows = 0
+    processed = 0
+    files_written = 0
+
+    existing_parts = list(cfg.paths.parquet_dir.glob(f"shard{shard_index:03d}_part*.parquet"))
+    part_idx = len(existing_parts)
+
+    with ProcessPoolExecutor(
+        max_workers=cfg.etl.workers,
+        initializer=_init_worker,
+        initargs=(
+            str(cfg.paths.ccd_dir),
+            str(cfg.paths.ccd_index_db),
+            cfg.fetch.model_dump_json(),
+            cfg.etl.model_dump_json(),
+            str(cfg.paths.clusters_file),
+        ),
+    ) as pool:
+        for start in range(0, len(todo), batch_size):
+            batch_ids = todo[start : start + batch_size]
+            ok, fail = download_mmcifs(
+                batch_ids,
+                scratch_mmcif_dir,
+                concurrency=cfg.fetch.concurrency,
+            )
+            batch_files = [
+                scratch_mmcif_dir / f"{pid}.cif.gz"
+                for pid in batch_ids
+                if (scratch_mmcif_dir / f"{pid}.cif.gz").exists()
+            ]
+            logger.info(
+                "Batch %d-%d: downloaded %d mmCIFs (%d failed), processing with %d workers...",
+                start + 1, start + len(batch_ids), ok, fail, cfg.etl.workers,
+            )
+
+            batch_rows: list[dict] = []
+            for _, rows in pool.map(_process_one_mmcif, [str(p) for p in batch_files]):
+                batch_rows.extend(rows)
+
+            if batch_rows:
+                table = pa.Table.from_pylist(batch_rows, schema=INTERACTION_ROW_SCHEMA)
+                out_path = cfg.paths.parquet_dir / f"shard{shard_index:03d}_part{part_idx:05d}.parquet"
+                tmp_path = out_path.with_suffix(".parquet.tmp")
+                pq.write_table(table, tmp_path, compression="zstd")
+                tmp_path.replace(out_path)
+                part_idx += 1
+                files_written += 1
+                total_rows += len(batch_rows)
+
+            # Checkpoint all attempted IDs in this batch (including 404/empty) so resume skips them
+            _append_checkpoint(cfg.paths.checkpoint_file, batch_ids)
+            processed += len(batch_ids)
+
+            if cleanup_batch_files:
+                for p in batch_files:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            logger.info(
+                "Progress: %d/%d PDBs done (%.1f%%) | %d total rows | %d shards written",
+                processed, len(todo), 100.0 * processed / len(todo), total_rows, files_written,
+            )
+
+    return ETLRunSummary(
+        processed_pdbs=processed,
+        total_rows=total_rows,
+        parquet_files_written=files_written,
+    )

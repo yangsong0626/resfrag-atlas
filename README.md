@@ -47,12 +47,19 @@ resfrag serve --db data/pilot/resfrag_pilot.sqlite --port 8765
 RESFRAG_DB_PATH=data/pilot/resfrag_pilot.sqlite resfrag-mcp
 ```
 
-## Full RCSB Cloud Deployment
+## Full RCSB Cloud & Google Colab Deployment
 
+### Option A: Google Colab + Google Drive (Zero-Disk Streaming ETL, Auto-Resume)
+Open [`notebooks/ResFrag_Atlas_Full_RCSB_Colab.ipynb`](notebooks/ResFrag_Atlas_Full_RCSB_Colab.ipynb) in Google Colab (select **CPU High-RAM** runtime). It runs `resfrag stream-etl`, downloading 500 mmCIFs at a time to `/tmp`, writing Zstd Parquet shards and checkpoints to Google Drive, and deleting temporary mmCIFs after every batch (`< 500 MB` disk footprint). When you download `resfrag_full.sqlite` locally and run `resfrag serve`, the 3D viewer lazily fetches and caches individual PDB `.cif.gz` files on demand.
+
+### Option B: Cloud Multi-Core VM / Docker
 ```bash
 # Single multi-core cloud VM (32-64 vCPU -> ~25-40 min for all ~120k+ PDBs)
 # Automatically compiles bulk zero-HTTP CCD SQLite index from components.cif.gz
 WORKERS=32 ./scripts/run_cloud_full.sh configs/full_rcsb.yaml
+
+# Or streaming mode with minimal disk footprint
+resfrag stream-etl --config configs/full_rcsb.yaml --workers 32 --batch-size 500
 
 # Or run containerized / sharded across N cloud nodes
 docker build -t resfrag-atlas:latest .
