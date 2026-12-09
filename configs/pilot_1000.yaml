@@ -1,0 +1,33 @@
+name: pilot_1000
+
+fetch:
+  max_resolution: 2.2
+  max_entries: 1000
+  experimental_methods:
+    - X-RAY DIFFRACTION
+  min_ligand_heavy_atoms: 8
+  max_ligand_heavy_atoms: 70
+  min_ligand_mw: 220.0
+  max_ligand_mw: 850.0
+  concurrency: 16
+  use_rcsb_clusters: true
+  cluster_identity: 30
+
+etl:
+  workers: 8
+  batch_size: 100
+  min_occupancy: 0.8
+  covalent_cutoff_angstrom: 2.1
+  exclude_covalent: true
+  exclude_artifacts: true
+  keep_cofactors_tagged: true
+  max_exemplars_per_bucket: 5
+
+paths:
+  data_dir: data/pilot
+  mmcif_dir: data/pilot/mmcif
+  ccd_dir: data/pilot/ccd
+  clusters_file: data/shared/clusters-by-entity-30.txt
+  parquet_dir: data/pilot/parquet
+  checkpoint_file: data/pilot/checkpoints/processed_pdbs.txt
+  db_path: data/pilot/resfrag_pilot.sqlite

@@ -1,0 +1,18 @@
+services:
+  resfrag-etl:
+    build: .
+    image: resfrag-atlas:latest
+    volumes:
+      - ./data:/app/data
+      - ./configs:/app/configs
+    environment:
+      - PYTHONUNBUFFERED=1
+    command: ["etl", "--config", "configs/full_rcsb.yaml", "--workers", "32", "--no-prefetch-ccds"]
+
+  resfrag-web:
+    image: resfrag-atlas:latest
+    volumes:
+      - ./data:/app/data:ro
+    ports:
+      - "8765:8765"
+    command: ["serve", "--db", "data/full/resfrag_full.sqlite", "--host", "0.0.0.0", "--port", "8765"]

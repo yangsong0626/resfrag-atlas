@@ -1,0 +1,359 @@
+"""Typer CLI for ResFrag Atlas ETL, database building, and CADD/Agent queries."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from resfrag.config import PipelineConfig
+from resfrag.db.aggregate import build_sqlite_database
+from resfrag.etl.pipeline import prefetch_ccds_for_mmcifs, run_etl_pipeline
+from resfrag.fetch.ccd_cache import build_bulk_ccd_index, download_components_cif
+from resfrag.fetch.rcsb_client import (
+    download_mmcifs,
+    download_sequence_clusters,
+    load_pdb_cluster_map,
+    query_rcsb_ligand_entries,
+)
+from resfrag.query.engine import ResFragQueryEngine
+
+app = typer.Typer(
+    name="resfrag",
+    help="ResFrag Atlas: RCSB PDB Residue-Fragment Interaction Dictionary & Agent Engine",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _setup_logging(verbose: bool = False) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s | %(levelname)-7s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+@app.command()
+def fetch(
+    config: Path = typer.Option(Path("configs/pilot_1000.yaml"), "--config", "-c"),
+    max_entries: Optional[int] = typer.Option(None, "--max-entries", help="Override config max_entries"),
+    fetch_ccds: bool = typer.Option(True, "--fetch-ccds/--no-fetch-ccds", help="Also download CCD definitions for ligands"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Query RCSB Search API v2 and download cluster-diverse mmCIF structures."""
+    _setup_logging(verbose)
+    cfg = PipelineConfig.from_yaml(config)
+    if max_entries is not None:
+        cfg.fetch.max_entries = max_entries
+    cfg.ensure_dirs()
+
+    cluster_map: dict[str, int] = {}
+    if cfg.fetch.use_rcsb_clusters:
+        download_sequence_clusters(cfg.paths.clusters_file, identity=cfg.fetch.cluster_identity)
+        cluster_map = load_pdb_cluster_map(cfg.paths.clusters_file)
+
+    pdb_ids = query_rcsb_ligand_entries(cfg.fetch, cluster_map=cluster_map, diverse_per_cluster=True)
+    id_list_path = cfg.paths.data_dir / "selected_pdb_ids.txt"
+    id_list_path.write_text("\n".join(pdb_ids) + "\n", encoding="utf-8")
+    console.print(f"[green]Selected {len(pdb_ids)} PDB entries[/green] -> {id_list_path}")
+
+    ok, fail = download_mmcifs(pdb_ids, cfg.paths.mmcif_dir, concurrency=cfg.fetch.concurrency)
+    console.print(f"[bold green]Downloaded/cached {ok} mmCIF files[/bold green] ({fail} failed)")
+
+    if fetch_ccds:
+        cif_files = sorted(cfg.paths.mmcif_dir.glob("*.cif.gz"))
+        ccd_ok, ccd_fail = prefetch_ccds_for_mmcifs(cif_files, cfg)
+        console.print(f"[bold green]Prefetched {ccd_ok} ligand CCD definitions[/bold green] ({ccd_fail} failed)")
+
+
+@app.command()
+def etl(
+    config: Path = typer.Option(Path("configs/pilot_1000.yaml"), "--config", "-c"),
+    shard_index: int = typer.Option(0, "--shard-index", help="0-based shard index for cloud fan-out"),
+    num_shards: int = typer.Option(1, "--num-shards", help="Total number of cloud shards"),
+    prefetch_ccds: bool = typer.Option(True, "--prefetch-ccds/--no-prefetch-ccds"),
+    workers: Optional[int] = typer.Option(None, "--workers", "-w"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Run resumable multiprocess ETL extracting residue-fragment interactions to Parquet."""
+    _setup_logging(verbose)
+    cfg = PipelineConfig.from_yaml(config)
+    if workers is not None:
+        cfg.etl.workers = workers
+    summary = run_etl_pipeline(
+        cfg,
+        shard_index=shard_index,
+        num_shards=num_shards,
+        prefetch_ccds=prefetch_ccds,
+    )
+    console.print(
+        f"[bold green]ETL complete[/bold green]: {summary.processed_pdbs} PDBs processed, "
+        f"{summary.total_rows:,} interaction-fragment rows written across {summary.parquet_files_written} parquet shard(s)."
+    )
+
+
+@app.command("build-ccd-index")
+def build_ccd_index_cmd(
+    config: Path = typer.Option(Path("configs/full_rcsb.yaml"), "--config", "-c"),
+    components_cif: Optional[Path] = typer.Option(
+        None, "--components-cif", help="Local path to RCSB components.cif.gz (downloads if omitted)"
+    ),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Download RCSB components.cif.gz (~90 MB) and compile a zero-HTTP SQLite CCD index for cloud ETL."""
+    _setup_logging(verbose)
+    cfg = PipelineConfig.from_yaml(config)
+    cfg.ensure_dirs()
+    cif_path = components_cif or (cfg.paths.ccd_index_db.parent / "components.cif.gz")
+    if not cif_path.exists():
+        download_components_cif(cif_path)
+    n = build_bulk_ccd_index(cif_path, cfg.paths.ccd_index_db)
+    console.print(f"[bold green]Indexed {n:,} CCD ligands[/bold green] -> {cfg.paths.ccd_index_db}")
+
+
+@app.command("build-db")
+def build_db(
+    config: Path = typer.Option(Path("configs/pilot_1000.yaml"), "--config", "-c"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Aggregate Parquet shards via DuckDB into the serving SQLite knowledge base."""
+    _setup_logging(verbose)
+    cfg = PipelineConfig.from_yaml(config)
+    summary = build_sqlite_database(cfg)
+    console.print(
+        f"[bold green]Database built[/bold green]: {summary.db_path}\n"
+        f"  PDBs: {summary.unique_pdbs:,} | 30%-Seq Clusters: {summary.unique_clusters:,} | "
+        f"Raw Rows: {summary.total_raw_rows:,}\n"
+        f"  Unique Fragments: {summary.unique_fragments:,} | Stat Buckets: {summary.stat_buckets:,} | "
+        f"Pair Bridges: {summary.pair_buckets:,} | 3D Exemplars: {summary.exemplars_saved:,}"
+    )
+
+
+@app.command()
+def stats(
+    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show database overview and per-amino-acid coverage."""
+    eng = ResFragQueryEngine(db)
+    info = eng.get_overview()
+    if as_json:
+        typer.echo(json.dumps(info, indent=2))
+        return
+
+    meta = info["metadata"]
+    console.print(f"[bold]ResFrag Atlas DB[/bold]: {db}")
+    console.print(
+        f"PDBs: {meta.get('unique_pdbs')} | 30% Clusters: {meta.get('unique_clusters')} | "
+        f"Unique Fragments: {meta.get('unique_fragments')} | Stat Buckets: {meta.get('stat_buckets')}"
+    )
+    tbl = Table(title="Sidechain Building-Block Coverage by Amino Acid")
+    tbl.add_column("Residue", style="cyan bold")
+    tbl.add_column("Unique Fragments", justify="right")
+    tbl.add_column("Drug-like Cluster Hits", justify="right")
+    for r in info["amino_acids"]:
+        tbl.add_row(r["residue"], str(r["unique_building_blocks"]), str(r["druglike_cluster_hits"]))
+    console.print(tbl)
+
+
+@app.command()
+def lookup(
+    residue: str = typer.Argument(..., help="1- or 3-letter amino acid code (e.g., ASP, TYR, W)"),
+    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    part: str = typer.Option("sidechain", "--part", help="sidechain | backbone_N | backbone_O"),
+    interaction_type: Optional[list[str]] = typer.Option(None, "--type", "-t"),
+    level: str = typer.Option("building_block", "--level", help="motif | building_block | ring_core"),
+    sort_by: str = typer.Option("balanced", "--sort", help="balanced | pmi | enrichment | frequency"),
+    include_cofactors: bool = typer.Option(False, "--include-cofactors"),
+    mw_max: Optional[float] = typer.Option(None, "--mw-max"),
+    min_clusters: int = typer.Option(1, "--min-clusters"),
+    top: int = typer.Option(15, "--top", "-k"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Lookup ranked PDB-validated fragments interacting with an amino acid."""
+    eng = ResFragQueryEngine(db)
+    rows = eng.lookup_residue_fragments(
+        residue=residue,
+        part=part,
+        interaction_types=interaction_type or None,
+        frag_level=level,
+        sort_by=sort_by,
+        exclude_cofactors=not include_cofactors,
+        mw_max=mw_max,
+        min_nr_clusters=min_clusters,
+        top_k=top,
+    )
+    if as_json:
+        typer.echo(json.dumps(rows, indent=2))
+        return
+
+    tbl = Table(title=f"{residue.upper()} ({part}) — {level} sorted by {sort_by}")
+    tbl.add_column("#", justify="right", style="dim")
+    tbl.add_column("Interaction", style="magenta")
+    tbl.add_column("Attachment SMILES ([*] exit)", style="green")
+    tbl.add_column("Clusters", justify="right")
+    tbl.add_column("PMI", justify="right", style="cyan")
+    tbl.add_column("O/E", justify="right")
+    tbl.add_column("MW", justify="right")
+    tbl.add_column("cLogP", justify="right")
+    tbl.add_column("Exemplar PDB")
+
+    for i, r in enumerate(rows, start=1):
+        ex = r.get("exemplars", [])
+        ex_str = (
+            f"{ex[0]['pdb_id']}:{ex[0]['ligand_ccd']} ({ex[0]['resolution']:.2f}A)"
+            if ex and ex[0].get("resolution") is not None
+            else (f"{ex[0]['pdb_id']}:{ex[0]['ligand_ccd']}" if ex else "-")
+        )
+        tbl.add_row(
+            str(i),
+            r["interaction_type"],
+            r["attachment_smiles"],
+            str(r["nr_count"]),
+            f"{r['pmi_score']:+.2f}",
+            f"{r['enrichment_ratio']:.1f}x",
+            f"{r['mw']:.0f}",
+            f"{r['clogp']:+.1f}",
+            ex_str,
+        )
+    console.print(tbl)
+
+
+@app.command()
+def isostere(
+    smiles: str = typer.Argument(..., help="Query fragment SMILES to replace"),
+    residue: str = typer.Option(..., "--residue", "-r"),
+    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    part: str = typer.Option("sidechain", "--part"),
+    interaction_type: Optional[str] = typer.Option(None, "--type", "-t"),
+    max_tanimoto: float = typer.Option(0.5, "--max-tanimoto"),
+    top: int = typer.Option(10, "--top", "-k"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Find PDB-validated bioisosteric replacements for a fragment at a target residue."""
+    eng = ResFragQueryEngine(db)
+    res = eng.find_interaction_bioisosteres(
+        query_smiles=smiles,
+        residue=residue,
+        part=part,
+        interaction_type=interaction_type,
+        max_tanimoto=max_tanimoto,
+        top_k=top,
+    )
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+
+    tbl = Table(title=f"Bioisosteres for {res['query_smiles']} @ {res['target_residue']} ({res['interaction_type']})")
+    tbl.add_column("Replacement ([*] exit)", style="green")
+    tbl.add_column("Interaction", style="magenta")
+    tbl.add_column("Sim", justify="right")
+    tbl.add_column("Clusters", justify="right")
+    tbl.add_column("PMI", justify="right", style="cyan")
+    tbl.add_column("MW", justify="right")
+    tbl.add_column("TPSA", justify="right")
+    for r in res["replacements"]:
+        tbl.add_row(
+            r["attachment_smiles"],
+            r["interaction_type"],
+            f"{r['tanimoto_to_query']:.2f}",
+            str(r["nr_count"]),
+            f"{r['pmi_score']:+.2f}",
+            f"{r['mw']:.0f}",
+            f"{r['tpsa']:.0f}",
+        )
+    console.print(tbl)
+
+
+@app.command()
+def explain(
+    smiles: str = typer.Argument(..., help="Fragment SMILES to profile across all 20 amino acids"),
+    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    top: int = typer.Option(15, "--top", "-k"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Reverse lookup: reveal which amino acids prefer a fragment across PDB."""
+    eng = ResFragQueryEngine(db)
+    res = eng.explain_fragment_preference(smiles=smiles, top_k=top)
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+
+    tbl = Table(title=f"Amino Acid Preference Profile for {res['query_smiles']}")
+    tbl.add_column("Residue", style="cyan bold")
+    tbl.add_column("Part")
+    tbl.add_column("Interaction", style="magenta")
+    tbl.add_column("Level")
+    tbl.add_column("Clusters", justify="right")
+    tbl.add_column("PMI", justify="right")
+    tbl.add_column("O/E", justify="right")
+    for r in res["preferred_residues"]:
+        tbl.add_row(
+            r["residue"],
+            r["part"],
+            r["interaction_type"],
+            r["frag_level"],
+            str(r["nr_count"]),
+            f"{r['pmi_score']:+.2f}",
+            f"{r['enrichment_ratio']:.1f}x",
+        )
+    console.print(tbl)
+
+
+@app.command()
+def pair(
+    res1: str = typer.Argument(..., help="First amino acid (e.g. ASP)"),
+    res2: str = typer.Argument(..., help="Second amino acid (e.g. TYR)"),
+    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    part1: Optional[str] = typer.Option(None, "--part1"),
+    part2: Optional[str] = typer.Option(None, "--part2"),
+    min_clusters: int = typer.Option(1, "--min-clusters"),
+    top: int = typer.Option(15, "--top", "-k"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Lookup single building-block fragments bridging two residues simultaneously."""
+    eng = ResFragQueryEngine(db)
+    rows = eng.lookup_residue_pair_fragments(
+        res1=res1, res2=res2, part1=part1, part2=part2, min_nr_clusters=min_clusters, top_k=top
+    )
+    if as_json:
+        typer.echo(json.dumps(rows, indent=2))
+        return
+
+    tbl = Table(title=f"Dual-Residue Bridging Fragments: {res1.upper()} + {res2.upper()}")
+    tbl.add_column("Anchor 1", style="cyan")
+    tbl.add_column("Anchor 2", style="magenta")
+    tbl.add_column("Attachment SMILES ([*] exit)", style="green")
+    tbl.add_column("Clusters", justify="right")
+    tbl.add_column("MW", justify="right")
+    tbl.add_column("Exemplar PDB")
+    for r in rows:
+        a1 = f"{r['res1']}({r['part1']}:{r['itype1']})"
+        a2 = f"{r['res2']}({r['part2']}:{r['itype2']})"
+        ex = f"{r['exemplar_pdb']}:{r['exemplar_ccd']}" if r.get("exemplar_pdb") else "-"
+        tbl.add_row(a1, a2, r["attachment_smiles"], str(r["nr_count"]), f"{r['mw']:.0f}", ex)
+    console.print(tbl)
+
+
+@app.command()
+def serve(
+    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8765, "--port"),
+) -> None:
+    """Start the interactive CADD 20-Amino-Acid Fragment Dictionary web server."""
+    import uvicorn
+    from resfrag.web.app import create_app
+
+    console.print(f"[bold green]Starting ResFrag Atlas Web Dictionary[/bold green] -> http://{host}:{port}")
+    uvicorn.run(create_app(db), host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    app()

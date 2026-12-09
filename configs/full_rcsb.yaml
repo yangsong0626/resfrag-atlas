@@ -1,0 +1,34 @@
+name: full_rcsb
+
+fetch:
+  max_resolution: 3.0
+  max_entries: null
+  experimental_methods:
+    - X-RAY DIFFRACTION
+    - ELECTRON MICROSCOPY
+  min_ligand_heavy_atoms: 7
+  max_ligand_heavy_atoms: 75
+  min_ligand_mw: 100.0
+  max_ligand_mw: 900.0
+  concurrency: 32
+  use_rcsb_clusters: true
+  cluster_identity: 30
+
+etl:
+  workers: 32
+  batch_size: 500
+  min_occupancy: 0.8
+  covalent_cutoff_angstrom: 2.1
+  exclude_covalent: true
+  exclude_artifacts: true
+  keep_cofactors_tagged: true
+  max_exemplars_per_bucket: 5
+
+paths:
+  data_dir: data/full
+  mmcif_dir: data/full/mmcif
+  ccd_dir: data/shared/ccd
+  clusters_file: data/shared/clusters-by-entity-30.txt
+  parquet_dir: data/full/parquet
+  checkpoint_file: data/full/checkpoints/processed_pdbs.txt
+  db_path: data/full/resfrag_full.sqlite
