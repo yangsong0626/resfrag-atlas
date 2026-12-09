@@ -8,8 +8,8 @@ __pycache__/
 dist/
 build/
 
-# Large regenerable RCSB / ETL data artifacts
-data/
+# Large regenerable RCSB / ETL data artifacts (root-anchored so src/resfrag/data/ is tracked!)
+/data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
