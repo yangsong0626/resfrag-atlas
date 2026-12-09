@@ -41,6 +41,10 @@ def _setup_logging(verbose: bool = False) -> None:
         format="%(asctime)s | %(levelname)-7s | %(message)s",
         datefmt="%H:%M:%S",
     )
+    if not verbose:
+        # Silence per-request httpx logs so long Colab/cloud runs stay clean & lag-free
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 @app.command()
