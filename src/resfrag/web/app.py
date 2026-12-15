@@ -236,6 +236,8 @@ const AAS = [
 ];
 let selectedAA = 'ASP';
 let aaCounts = {};
+let lastSingleRows = [];
+let lastPairRows = [];
 
 async function init() {
   const ov = await (await fetch('/api/overview')).json();
@@ -284,9 +286,10 @@ async function loadLookup() {
     top: 30
   });
   const rows = await (await fetch('/api/lookup?' + qs)).json();
+  lastSingleRows = rows;
   const box = document.getElementById('cardsSingle');
   if (!rows.length) { box.innerHTML = '<div style="color:var(--muted)">No matching fragments for these filters. Try lowering Min Clusters.</div>'; return; }
-  box.innerHTML = rows.map(r => {
+  box.innerHTML = rows.map((r, idx) => {
     const cstr = (r.contact_atom_idxs||[]).join(',');
     const ex = (r.exemplars||[])[0];
     const exLink = ex ? `<a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${ex.pdb_id}">${ex.pdb_id}:${ex.ligand_ccd} (${Number(ex.resolution||0).toFixed(2)}A)</a>` : '';
@@ -307,7 +310,7 @@ async function loadLookup() {
         </div>
         <div class="card-actions">
           ${exLink}
-          <button class="btn-sm" onclick="open3D('${r.residue}','${r.frag_id}','${r.part}','${r.interaction_type}',${JSON.stringify(r.smiles).replace(/"/g, '&quot;')})">3D Interaction</button>
+          <button class="btn-sm" onclick="openSingle3D(${idx})">3D Interaction</button>
         </div>
       </div>
     </div>`;
@@ -322,9 +325,10 @@ async function loadPair() {
     top: 24
   });
   const rows = await (await fetch('/api/pair?' + qs)).json();
+  lastPairRows = rows;
   const box = document.getElementById('cardsPair');
   if (!rows.length) { box.innerHTML = '<div style="color:var(--muted)">No bridging fragments found for this residue pair in current DB.</div>'; return; }
-  box.innerHTML = rows.map(r => `
+  box.innerHTML = rows.map((r, idx) => `
     <div class="card">
       <div class="svg-wrap">
         <span class="badge">${r.res1}(${r.itype1}) + ${r.res2}(${r.itype2})</span>
@@ -340,7 +344,7 @@ async function loadPair() {
         </div>
         <div class="card-actions">
           <a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${r.exemplar_pdb}">${r.exemplar_pdb}:${r.exemplar_ccd}</a>
-          <button class="btn-sm" onclick="open3D('${r.res1}','${r.frag_id}','${r.part1}','${r.itype1}',${JSON.stringify(r.smiles).replace(/"/g, '&quot;')})">3D Interaction</button>
+          <button class="btn-sm" onclick="openPair3D(${idx})">3D Interaction</button>
         </div>
       </div>
     </div>`).join('');
@@ -349,6 +353,34 @@ async function loadPair() {
 let currentExemplars = [];
 let currentScene = null;
 let currentQueryCtx = null;
+
+async function openSingle3D(idx) {
+  const r = lastSingleRows[idx];
+  if (!r) return;
+  await open3D(r.residue, r.frag_id, r.part, r.interaction_type, r.smiles);
+}
+
+async function openPair3D(idx) {
+  const r = lastPairRows[idx];
+  if (!r || !r.exemplar_pdb) return;
+  currentQueryCtx = {
+    residue: r.res1, fragId: r.frag_id, part: r.part1, itype: r.itype1,
+    fragSmiles: r.smiles || '',
+    res2: r.res2, part2: r.part2, itype2: r.itype2,
+  };
+  currentExemplars = [{
+    pdb_id: r.exemplar_pdb,
+    chain_id: '',
+    res_seq: 0,
+    ligand_ccd: r.exemplar_ccd,
+    resolution: r.median_resolution,
+    ligand_smiles: r.smiles,
+  }];
+  document.getElementById('modalBg').style.display = 'flex';
+  document.getElementById('exPills').innerHTML =
+    `<button class="ex-pill active" id="exPill0">${r.exemplar_pdb}:${r.exemplar_ccd}</button>`;
+  await loadExemplarScene(0);
+}
 
 async function open3D(residue, fragId, part, itype, fragSmiles) {
   currentQueryCtx = { residue, fragId, part, itype, fragSmiles: fragSmiles || '' };
@@ -378,24 +410,32 @@ async function loadExemplarScene(idx) {
   const ex = currentExemplars[idx];
   const ctx = currentQueryCtx;
   document.getElementById('rcsbLink').href = `https://www.rcsb.org/structure/${ex.pdb_id}`;
+  document.getElementById('modalTitle').textContent = `Fetching real 3D structure ${ex.pdb_id}:${ex.ligand_ccd}...`;
+  document.getElementById('viewer3d').innerHTML = '';
 
-  const qs = new URLSearchParams({
+  const paramsObj = {
     pdb_id: ex.pdb_id,
-    chain_id: ex.chain_id,
-    res_seq: ex.res_seq,
+    chain_id: ex.chain_id || '',
+    res_seq: ex.res_seq || 0,
     ligand_ccd: ex.ligand_ccd,
     frag_smiles: ctx.fragSmiles,
     part: ctx.part,
     itype: ctx.itype,
-  });
+    res_name: ctx.residue,
+  };
+  if (ctx.res2) {
+    paramsObj.res2 = ctx.res2;
+    paramsObj.part2 = ctx.part2 || 'sidechain';
+    paramsObj.itype2 = ctx.itype2 || 'HBD';
+  }
+  const qs = new URLSearchParams(paramsObj);
   const resp = await fetch('/api/complex3d?' + qs);
   if (resp.ok) {
     currentScene = await resp.json();
     currentScene._exemplar = ex;
     renderCurrent3D();
   } else {
-    // Fallback to local-frame fragment MolBlock if mmCIF is not present on server
-    currentScene = { fallback_mol: ex.canonical_3d_mol, _exemplar: ex };
+    currentScene = { is_fallback: true, fallback_mol: ex.canonical_3d_mol || null, _exemplar: ex };
     renderCurrent3D();
   }
 }
@@ -407,15 +447,19 @@ function renderCurrent3D() {
   const ex = currentScene._exemplar;
   const viewer = $3Dmol.createViewer(vEl, { backgroundColor: '#0b1220' });
 
-  if (currentScene.fallback_mol) {
-    document.getElementById('modalTitle').textContent = `${ex.residue} (${ex.interaction_type}) — ${ex.pdb_id}:${ex.ligand_ccd}`;
-    document.getElementById('modalSubtitle').textContent = '(Local-frame fallback — mmCIF not cached)';
-    document.getElementById('modalMeta').textContent = `Full ligand SMILES: ${ex.ligand_smiles}`;
-    viewer.addModel(currentScene.fallback_mol, 'sdf');
-    viewer.setStyle({}, { stick: { radius: 0.22, colorscheme: 'greenCarbon' } });
-    viewer.resize();
-    viewer.zoomTo();
-    viewer.render();
+  if (currentScene.is_fallback) {
+    document.getElementById('modalTitle').textContent = `${ex.residue || ''} — ${ex.pdb_id}:${ex.ligand_ccd}`;
+    document.getElementById('modalMeta').textContent = ex.ligand_smiles ? `Full ligand SMILES: ${ex.ligand_smiles}` : '';
+    if (currentScene.fallback_mol) {
+      document.getElementById('modalSubtitle').textContent = '(Local-frame fragment template)';
+      viewer.addModel(currentScene.fallback_mol, 'sdf');
+      viewer.setStyle({}, { stick: { radius: 0.22, colorscheme: 'greenCarbon' } });
+      viewer.resize();
+      viewer.zoomTo();
+      viewer.render();
+    } else {
+      document.getElementById('modalSubtitle').textContent = 'Could not load 3D structure from RCSB — check network or click Open on RCSB.';
+    }
     return;
   }
 
@@ -424,8 +468,11 @@ function renderCurrent3D() {
   const showFullLig = document.getElementById('chkFullLig').checked;
   const showLabels = document.getElementById('chkLabels').checked;
 
+  const pairHeader = sc.second_residue
+    ? ` + ${sc.second_residue.res_name} ${sc.second_residue.res_seq} (${sc.second_residue.chain_id})`
+    : '';
   document.getElementById('modalTitle').textContent =
-    `${sc.pdb_id} (${sc.resolution || '?'} A) — ${sc.res_name} ${sc.res_seq} (Chain ${sc.chain_id}) ↔ Ligand ${sc.ligand_ccd}`;
+    `${sc.pdb_id} (${sc.resolution || '?'} A) — ${sc.res_name} ${sc.res_seq} (${sc.chain_id})${pairHeader} ↔ ${sc.ligand_ccd}`;
   document.getElementById('modalSubtitle').textContent = `${sc.part} · ${sc.interaction_type}`;
 
   // 1. Surrounding binding pocket context (subtle thin gray sticks)
@@ -437,17 +484,22 @@ function renderCurrent3D() {
     });
   }
 
-  // 2. Real Target Amino Acid (bold sky-blue carbon sticks)
+  const focusModels = [];
+
+  // 2. Real Target Amino Acid 1 (bold sky-blue carbon sticks)
   const mTarget = viewer.addModel(sc.target_residue_pdb, 'pdb');
   mTarget.setStyle({}, {
     stick: { radius: 0.22, colorscheme: 'cyanCarbon' },
     sphere: { scale: 0.22, colorscheme: 'cyanCarbon' }
   });
+  focusModels.push(mTarget);
   if (showLabels) {
+    const tAtoms = mTarget.selectedAtoms({});
+    const tPos = tAtoms.length
+      ? { x: tAtoms[0].x, y: tAtoms[0].y + 0.9, z: tAtoms[0].z }
+      : { x: sc.focus_center[0], y: sc.focus_center[1] + 1.5, z: sc.focus_center[2] };
     viewer.addLabel(`${sc.res_name} ${sc.res_seq} (${sc.chain_id})`, {
-      position: sc.interactions && sc.interactions.length
-        ? { x: sc.interactions[0].start[0], y: sc.interactions[0].start[1] + 0.9, z: sc.interactions[0].start[2] }
-        : { x: sc.focus_center[0], y: sc.focus_center[1] + 1.5, z: sc.focus_center[2] },
+      position: tPos,
       fontSize: 12,
       fontColor: '#7dd3fc',
       backgroundColor: '#0f172a',
@@ -457,14 +509,44 @@ function renderCurrent3D() {
     });
   }
 
-  // 3. Full Real Crystal Ligand (muted translucent slate sticks)
-  if (showFullLig) {
-    const mLig = sc.ligand_sdf
+  // 2b. Optional Second Bridging Amino Acid (bold violet carbon sticks)
+  if (sc.second_residue && sc.second_residue.pdb_block) {
+    const mTarget2 = viewer.addModel(sc.second_residue.pdb_block, 'pdb');
+    mTarget2.setStyle({}, {
+      stick: { radius: 0.22, colorscheme: 'magentaCarbon' },
+      sphere: { scale: 0.22, colorscheme: 'magentaCarbon' }
+    });
+    focusModels.push(mTarget2);
+    if (showLabels) {
+      const t2Atoms = mTarget2.selectedAtoms({});
+      if (t2Atoms.length) {
+        viewer.addLabel(`${sc.second_residue.res_name} ${sc.second_residue.res_seq} (${sc.second_residue.chain_id})`, {
+          position: { x: t2Atoms[0].x, y: t2Atoms[0].y + 0.9, z: t2Atoms[0].z },
+          fontSize: 12,
+          fontColor: '#f5d0fe',
+          backgroundColor: '#0f172a',
+          backgroundOpacity: 0.78,
+          borderColor: '#e879f9',
+          borderThickness: 1,
+        });
+      }
+    }
+  }
+
+  // 3. Full Real Crystal Ligand (muted translucent slate sticks, or bold green if fragment_sdf absent)
+  let mLig = null;
+  if (showFullLig || !sc.fragment_sdf) {
+    mLig = sc.ligand_sdf
       ? viewer.addModel(sc.ligand_sdf, 'sdf')
       : viewer.addModel(sc.ligand_pdb, 'pdb');
-    mLig.setStyle({}, {
-      stick: { radius: 0.13, colorscheme: 'default', opacity: sc.fragment_sdf ? 0.55 : 0.95 }
-    });
+    if (sc.fragment_sdf) {
+      mLig.setStyle({}, { stick: { radius: 0.13, colorscheme: 'default', opacity: 0.55 } });
+    } else {
+      mLig.setStyle({}, {
+        stick: { radius: 0.23, colorscheme: 'greenCarbon' },
+        sphere: { scale: 0.22, colorscheme: 'greenCarbon' }
+      });
+    }
   }
 
   // 4. Highlighted Interacting Fragment in exact real PDB coordinates (bold emerald-green sticks)
@@ -475,6 +557,9 @@ function renderCurrent3D() {
       stick: { radius: 0.25, colorscheme: 'greenCarbon' },
       sphere: { scale: 0.24, colorscheme: 'greenCarbon' }
     });
+    focusModels.push(mFrag);
+  } else if (mLig) {
+    focusModels.push(mLig);
   }
 
   // 5. Real 3D Dashed Interaction Lines + Distance Labels
@@ -503,11 +588,11 @@ function renderCurrent3D() {
     }
   }
 
-  // Ensure HiDPI/Retina canvas dimensions match container before zooming & centering
+  // Zoom onto BOTH target amino acid(s) AND interacting fragment/ligand so neither is clipped!
   viewer.resize();
   try {
-    viewer.zoomTo({ model: mTarget });
-    viewer.zoom(0.75);
+    viewer.zoomTo({ model: focusModels });
+    viewer.zoom(0.84);
   } catch (e) {
     viewer.zoomTo();
   }
@@ -515,7 +600,8 @@ function renderCurrent3D() {
 
   const intSummary = (sc.interactions || []).map(x => `${x.res_atom}···${x.lig_atom} (${x.distance} A)`).join(' | ');
   document.getElementById('modalMeta').textContent =
-    `Pocket context: ${sc.pocket_residue_count} surrounding residues | Contacts: ${intSummary || 'N/A'} | Full ligand SMILES: ${ex.ligand_smiles}`;
+    `Pocket context: ${sc.pocket_residue_count} surrounding residues | Contacts: ${intSummary || 'N/A'}` +
+    (ex.ligand_smiles ? ` | Ligand SMILES: ${ex.ligand_smiles}` : '');
 }
 function closeModal() { document.getElementById('modalBg').style.display = 'none'; }
 init();
@@ -596,6 +682,10 @@ def create_app(
         frag_smiles = q.get("frag_smiles", "").strip()
         part = q.get("part", "sidechain").strip()
         itype = q.get("itype", "HBD").strip()
+        res_name_hint = q.get("res_name", "").strip() or None
+        res2 = q.get("res2", "").strip() or None
+        part2 = q.get("part2", "").strip() or None
+        itype2 = q.get("itype2", "").strip() or None
         scene = build_real_pdb_3d_scene(
             pdb_id=pdb_id,
             chain_id=chain_id,
@@ -607,6 +697,10 @@ def create_app(
             mmcif_dir=mmcif_p,
             ccd_dir=ccd_p,
             ccd_index_db=ccd_idx_p if ccd_idx_p.exists() else None,
+            res_name_hint=res_name_hint,
+            res2=res2,
+            part2=part2,
+            itype2=itype2,
         )
         if scene is None:
             return JSONResponse({"error": "Real PDB structure not available locally"}, status_code=404)

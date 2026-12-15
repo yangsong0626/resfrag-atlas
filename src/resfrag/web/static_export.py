@@ -251,9 +251,13 @@ const pairDataCache = new Map();
 const cifTextCache = new Map();
 
 let selectedAA = 'ASP';
+let lastSingleRows = [];
+let lastPairRows = [];
 let currentExemplars = [];
 let currentCtx = null;
 let currentCifText = null;
+let currentCcdText = null;
+const ccdTextCache = new Map();
 
 // Initialize RDKit.js WASM asynchronously
 if (window.initRDKitModule) {
@@ -383,6 +387,7 @@ function renderSingleCards() {
     return (b.balanced_score - a.balanced_score) || (b.nr_count - a.nr_count);
   });
   rows = rows.slice(0, topK);
+  lastSingleRows = rows;
 
   const box = document.getElementById('cardsSingle');
   if (!rows.length) {
@@ -396,14 +401,6 @@ function renderSingleCards() {
     const exLink = ex
       ? `<a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${ex.pdb_id}">${ex.pdb_id}:${ex.ligand_ccd} (${Number(ex.resolution||0).toFixed(2)}A)</a>`
       : '';
-    const payload = encodeURIComponent(JSON.stringify({
-      residue: selectedAA,
-      part: r.part,
-      itype: r.interaction_type,
-      smiles: r.smiles,
-      attachment_smiles: r.attachment_smiles,
-      exemplars: r.exemplars || []
-    }));
     return `<div class="card">
       <div class="svg-wrap">
         <span class="badge">${r.interaction_type}</span>
@@ -421,7 +418,7 @@ function renderSingleCards() {
         </div>
         <div class="card-actions">
           ${exLink}
-          ${ex ? `<button class="btn-sm" onclick="open3DFromPayload('${payload}')">3D Interaction</button>` : ''}
+          ${ex ? `<button class="btn-sm" onclick="openSingle3D(${idx})">3D Interaction</button>` : ''}
         </div>
       </div>
     </div>`;
@@ -454,28 +451,15 @@ function renderPairCards() {
     ((r.res1 === r1 && r.res2 === r2) || (r.res1 === r2 && r.res2 === r1)) &&
     r.nr_count >= minCl
   ).slice(0, 48);
+  lastPairRows = rows;
 
   const box = document.getElementById('cardsPair');
   if (!rows.length) {
     box.innerHTML = '<div style="color:var(--muted)">No bridging fragments found for this residue pair at current Min Clusters.</div>';
     return;
   }
-  box.innerHTML = rows.map(r => {
+  box.innerHTML = rows.map((r, idx) => {
     const svg = renderHighlightedSVG(r.attachment_smiles, []);
-    const payload = encodeURIComponent(JSON.stringify({
-      residue: r.res1,
-      part: r.part1,
-      itype: r.itype1,
-      smiles: r.smiles,
-      attachment_smiles: r.attachment_smiles,
-      exemplars: r.exemplar_pdb ? [{
-        pdb_id: r.exemplar_pdb,
-        chain_id: r.exemplar_chain || '',
-        res_seq: r.exemplar_res_seq || 0,
-        ligand_ccd: r.exemplar_ccd,
-        resolution: r.median_resolution
-      }] : []
-    }));
     return `<div class="card">
       <div class="svg-wrap">
         <span class="badge">${r.res1}(${r.itype1}) + ${r.res2}(${r.itype2})</span>
@@ -491,7 +475,7 @@ function renderPairCards() {
         </div>
         <div class="card-actions">
           <a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${r.exemplar_pdb}">${r.exemplar_pdb}:${r.exemplar_ccd}</a>
-          ${r.exemplar_pdb ? `<button class="btn-sm" onclick="open3DFromPayload('${payload}')">3D Interaction</button>` : ''}
+          ${r.exemplar_pdb ? `<button class="btn-sm" onclick="openPair3D(${idx})">3D Interaction</button>` : ''}
         </div>
       </div>
     </div>`;
@@ -503,10 +487,15 @@ function dist3(a, b) {
   return Math.sqrt(dx*dx + dy*dy + dz*dz);
 }
 
-async function open3DFromPayload(encoded) {
-  const ctx = JSON.parse(decodeURIComponent(encoded));
-  currentCtx = ctx;
-  currentExemplars = ctx.exemplars || [];
+async function openSingle3D(idx) {
+  const r = lastSingleRows[idx];
+  if (!r || !r.exemplars || !r.exemplars.length) return;
+  currentCtx = {
+    residue: selectedAA, part: r.part, itype: r.interaction_type,
+    smiles: r.smiles, attachment_smiles: r.attachment_smiles,
+    exemplars: r.exemplars
+  };
+  currentExemplars = r.exemplars;
   document.getElementById('modalBg').style.display = 'flex';
   document.getElementById('exPills').innerHTML = currentExemplars.map((ex, i) =>
     `<button class="ex-pill${i===0?' active':''}" onclick="loadExemplarCif(${i})">${ex.pdb_id}:${ex.ligand_ccd} (${Number(ex.resolution||0).toFixed(2)} A)</button>`
@@ -514,27 +503,335 @@ async function open3DFromPayload(encoded) {
   await loadExemplarCif(0);
 }
 
+async function openPair3D(idx) {
+  const r = lastPairRows[idx];
+  if (!r || !r.exemplar_pdb) return;
+  const ex = {
+    pdb_id: r.exemplar_pdb,
+    chain_id: '',
+    res_seq: 0,
+    ligand_ccd: r.exemplar_ccd,
+    resolution: r.median_resolution
+  };
+  currentCtx = {
+    residue: r.res1, part: r.part1, itype: r.itype1,
+    res2: r.res2, part2: r.part2, itype2: r.itype2,
+    smiles: r.smiles, attachment_smiles: r.attachment_smiles,
+    exemplars: [ex]
+  };
+  currentExemplars = [ex];
+  document.getElementById('modalBg').style.display = 'flex';
+  document.getElementById('exPills').innerHTML =
+    `<button class="ex-pill active">${ex.pdb_id}:${ex.ligand_ccd}${ex.resolution ? ' (' + Number(ex.resolution).toFixed(2) + ' A)' : ''}</button>`;
+  await loadExemplarCif(0);
+}
+
+// Tokenize a single mmCIF data row (handles single/double quoted tokens)
+function tokenizeCifLine(line) {
+  const out = [];
+  const re = /'([^']*)'|"([^"]*)"|(\S+)/g;
+  let m;
+  while ((m = re.exec(line)) !== null) {
+    out.push(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]));
+  }
+  return out;
+}
+
+// Parse _atom_site directly using exact auth_asym_id & auth_seq_id (matches gemmi 100%!)
+function parseMmCifAtoms(cifText) {
+  const lines = cifText.split(/\r?\n/);
+  let i = 0, n = lines.length;
+  const cols = [];
+  while (i < n) {
+    if (lines[i].trim() === 'loop_') {
+      let j = i + 1;
+      const tmpCols = [];
+      while (j < n && lines[j].trim().startsWith('_')) {
+        tmpCols.push(lines[j].trim());
+        j++;
+      }
+      if (tmpCols.length > 0 && tmpCols[0].startsWith('_atom_site.')) {
+        for (const c of tmpCols) cols.push(c.slice('_atom_site.'.length));
+        i = j;
+        break;
+      }
+    }
+    i++;
+  }
+  if (!cols.length) return [];
+
+  const idxGroup = cols.indexOf('group_PDB');
+  const idxElem = cols.indexOf('type_symbol');
+  const idxLabelAtom = cols.indexOf('label_atom_id');
+  const idxAuthAtom = cols.indexOf('auth_atom_id');
+  const idxAlt = cols.indexOf('label_alt_id');
+  const idxAuthComp = cols.indexOf('auth_comp_id');
+  const idxLabelComp = cols.indexOf('label_comp_id');
+  const idxAuthAsym = cols.indexOf('auth_asym_id');
+  const idxLabelAsym = cols.indexOf('label_asym_id');
+  const idxAuthSeq = cols.indexOf('auth_seq_id');
+  const idxLabelSeq = cols.indexOf('label_seq_id');
+  const idxIns = cols.indexOf('pdbx_PDB_ins_code');
+  const idxX = cols.indexOf('Cartn_x');
+  const idxY = cols.indexOf('Cartn_y');
+  const idxZ = cols.indexOf('Cartn_z');
+  const idxModel = cols.indexOf('pdbx_PDB_model_num');
+
+  const atoms = [];
+  let firstModel = null;
+  let seenKeys = new Set();
+
+  for (; i < n; i++) {
+    const raw = lines[i].trim();
+    if (!raw || raw.startsWith('#') || raw === 'loop_' || raw.startsWith('_')) {
+      if (atoms.length > 0 && (raw.startsWith('#') || raw === 'loop_' || raw.startsWith('_'))) break;
+      continue;
+    }
+    const t = tokenizeCifLine(raw);
+    if (t.length < cols.length) continue;
+
+    if (idxModel >= 0) {
+      const mnum = t[idxModel];
+      if (firstModel === null) firstModel = mnum;
+      else if (mnum !== firstModel) continue;
+    }
+    const elem = (idxElem >= 0 ? t[idxElem] : '').toUpperCase();
+    if (elem === 'H' || elem === 'D' || elem === 'T') continue;
+
+    const alt = idxAlt >= 0 ? t[idxAlt] : '.';
+    if (alt !== '.' && alt !== '?' && alt !== '' && alt !== 'A') continue;
+
+    const chain = (idxAuthAsym >= 0 && t[idxAuthAsym] !== '.' && t[idxAuthAsym] !== '?')
+      ? t[idxAuthAsym] : (idxLabelAsym >= 0 ? t[idxLabelAsym] : 'A');
+    const comp = ((idxAuthComp >= 0 && t[idxAuthComp] !== '.' && t[idxAuthComp] !== '?')
+      ? t[idxAuthComp] : (idxLabelComp >= 0 ? t[idxLabelComp] : 'UNK')).toUpperCase();
+    const seqStr = (idxAuthSeq >= 0 && t[idxAuthSeq] !== '.' && t[idxAuthSeq] !== '?')
+      ? t[idxAuthSeq] : (idxLabelSeq >= 0 ? t[idxLabelSeq] : '1');
+    const resi = parseInt(seqStr, 10) || 0;
+    const ins = (idxIns >= 0 && t[idxIns] !== '.' && t[idxIns] !== '?') ? t[idxIns] : '';
+    const atomName = (idxAuthAtom >= 0 && t[idxAuthAtom] !== '.' && t[idxAuthAtom] !== '?')
+      ? t[idxAuthAtom] : (idxLabelAtom >= 0 ? t[idxLabelAtom] : elem);
+    const het = idxGroup >= 0 ? (t[idxGroup] === 'HETATM') : !(comp in AA_ROLES);
+
+    const dedupKey = `${chain}|${resi}|${ins}|${comp}|${atomName}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    atoms.push({
+      het, elem, atom: atomName, resn: comp, chain, resi, ins,
+      x: parseFloat(t[idxX]), y: parseFloat(t[idxY]), z: parseFloat(t[idxZ])
+    });
+  }
+  return atoms;
+}
+
+// Parse _chem_comp_bond from RCSB CCD .cif for exact covalent bond orders on any crystal ligand!
+function parseCcdBonds(ccdText) {
+  if (!ccdText) return [];
+  const lines = ccdText.split(/\r?\n/);
+  let i = 0, n = lines.length;
+  const cols = [];
+  while (i < n) {
+    if (lines[i].trim() === 'loop_') {
+      let j = i + 1;
+      const tmp = [];
+      while (j < n && lines[j].trim().startsWith('_')) { tmp.push(lines[j].trim()); j++; }
+      if (tmp.length > 0 && tmp[0].startsWith('_chem_comp_bond.')) {
+        for (const c of tmp) cols.push(c.slice('_chem_comp_bond.'.length));
+        i = j;
+        break;
+      }
+    }
+    i++;
+  }
+  if (!cols.length) return [];
+  const i1 = cols.indexOf('atom_id_1');
+  const i2 = cols.indexOf('atom_id_2');
+  const io = cols.indexOf('value_order');
+  const bonds = [];
+  for (; i < n; i++) {
+    const raw = lines[i].trim();
+    if (!raw || raw.startsWith('#') || raw === 'loop_' || raw.startsWith('_')) {
+      if (bonds.length > 0) break;
+      continue;
+    }
+    const t = tokenizeCifLine(raw);
+    if (t.length < cols.length) continue;
+    const ordStr = (io >= 0 ? t[io] : 'SING').toUpperCase();
+    const order = ordStr.startsWith('DOUB') ? 2 : (ordStr.startsWith('TRIP') ? 3 : 1);
+    bonds.push([t[i1], t[i2], order]);
+  }
+  return bonds;
+}
+
+function atomsToPdbBlock(atoms) {
+  const lines = [];
+  let serial = 1;
+  const chainMap = new Map();
+  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  for (const a of atoms) {
+    if (!chainMap.has(a.chain)) {
+      const c1 = (a.chain && a.chain.length === 1 && /[A-Za-z0-9]/.test(a.chain))
+        ? a.chain : alpha[chainMap.size % alpha.length];
+      chainMap.set(a.chain, c1);
+    }
+    const ch1 = chainMap.get(a.chain);
+    const rec = a.het ? 'HETATM' : 'ATOM  ';
+    const ser = String(serial++).padStart(5, ' ');
+    const an = a.atom.length >= 4 ? a.atom.slice(0, 4) : (' ' + a.atom).padEnd(4, ' ');
+    const rn = (a.resn || 'LIG').slice(0, 3).padStart(3, ' ');
+    const sq = String(Math.max(-999, Math.min(9999, a.resi))).padStart(4, ' ');
+    const xs = a.x.toFixed(3).padStart(8, ' ');
+    const ys = a.y.toFixed(3).padStart(8, ' ');
+    const zs = a.z.toFixed(3).padStart(8, ' ');
+    const el = (a.elem.length > 1 ? a.elem[0] + a.elem.slice(1).toLowerCase() : a.elem).padStart(2, ' ');
+    lines.push(`${rec}${ser} ${an} ${rn} ${ch1}${sq}    ${xs}${ys}${zs}  1.00 20.00          ${el}`);
+  }
+  lines.push('END');
+  return lines.join('\n');
+}
+
+function ligandToSdfBlock(ligAtoms, ccdBonds) {
+  if (!ligAtoms.length || !ccdBonds.length) return null;
+  const idxByName = new Map();
+  ligAtoms.forEach((a, i) => idxByName.set(a.atom, i + 1));
+  const validBonds = [];
+  for (const [b1, b2, ord] of ccdBonds) {
+    if (idxByName.has(b1) && idxByName.has(b2)) {
+      validBonds.push([idxByName.get(b1), idxByName.get(b2), ord]);
+    }
+  }
+  if (!validBonds.length) return null;
+  const lines = ['Ligand', '  ResFragAtlas3D', '',
+    String(ligAtoms.length).padStart(3, ' ') + String(validBonds.length).padStart(3, ' ') + '  0  0  0  0  0  0  0  0999 V2000'
+  ];
+  for (const a of ligAtoms) {
+    const el = (a.elem.length > 1 ? a.elem[0] + a.elem.slice(1).toLowerCase() : a.elem).padEnd(3, ' ');
+    lines.push(`${a.x.toFixed(4).padStart(10, ' ')}${a.y.toFixed(4).padStart(10, ' ')}${a.z.toFixed(4).padStart(10, ' ')} ${el} 0  0  0  0  0  0  0  0  0  0  0  0`);
+  }
+  for (const [u, v, ord] of validBonds) {
+    lines.push(`${String(u).padStart(3, ' ')}${String(v).padStart(3, ' ')}${String(ord).padStart(3, ' ')}  0  0  0  0`);
+  }
+  lines.push('M  END');
+  return lines.join('\n');
+}
+
 async function loadExemplarCif(idx) {
   document.querySelectorAll('.ex-pill').forEach((el, i) => el.classList.toggle('active', i === idx));
   const ex = currentExemplars[idx];
   currentCtx._activeEx = ex;
   const pdbU = ex.pdb_id.toUpperCase();
+  const ccdU = (ex.ligand_ccd || '').toUpperCase();
   document.getElementById('rcsbLink').href = `https://www.rcsb.org/structure/${pdbU}`;
   document.getElementById('modalTitle').textContent = `Fetching ${pdbU}.cif directly from RCSB PDB...`;
   document.getElementById('modalSubtitle').textContent = `${currentCtx.residue} · ${currentCtx.itype}`;
   document.getElementById('viewer3d').innerHTML = '';
 
   try {
-    if (!cifTextCache.has(pdbU)) {
-      const resp = await fetch(`https://files.rcsb.org/download/${pdbU}.cif`);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      cifTextCache.set(pdbU, await resp.text());
-    }
-    currentCifText = cifTextCache.get(pdbU);
+    const pCif = cifTextCache.has(pdbU)
+      ? Promise.resolve(cifTextCache.get(pdbU))
+      : fetch(`https://files.rcsb.org/download/${pdbU}.cif`).then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.text();
+        }).then(t => { cifTextCache.set(pdbU, t); return t; });
+
+    const pCcd = (!ccdU) ? Promise.resolve('') : (
+      ccdTextCache.has(ccdU)
+        ? Promise.resolve(ccdTextCache.get(ccdU))
+        : fetch(`https://files.rcsb.org/ligands/download/${ccdU}.cif`)
+            .then(r => r.ok ? r.text() : '')
+            .catch(() => '')
+            .then(t => { ccdTextCache.set(ccdU, t); return t; })
+    );
+
+    const [cifTxt, ccdTxt] = await Promise.all([pCif, pCcd]);
+    currentCifText = cifTxt;
+    currentCcdText = ccdTxt;
     renderCurrent3D();
   } catch (err) {
     document.getElementById('modalTitle').textContent = `Could not fetch ${pdbU}.cif (${err.message})`;
   }
+}
+
+function findClosestResidueGroup(allAtoms, resType, refAtoms, excludeKey) {
+  const groups = new Map();
+  for (const a of allAtoms) {
+    if (a.het || a.resn !== resType) continue;
+    const k = `${a.chain}|${a.resi}|${a.ins}`;
+    if (excludeKey && k === excludeKey) continue;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(a);
+  }
+  let bestGrp = [], bestD = 1e9;
+  for (const grp of groups.values()) {
+    for (const ra of grp) {
+      for (const la of refAtoms) {
+        const d = dist3(ra, la);
+        if (d < bestD) { bestD = d; bestGrp = grp; }
+      }
+    }
+  }
+  return bestGrp;
+}
+
+function computeDashedContacts(resAtoms, resName, part, itype, ligAtoms) {
+  const roles = AA_ROLES[resName] || {};
+  let roleNames = [];
+  if (part === 'backbone_N') roleNames = ['N'];
+  else if (part === 'backbone_O') roleNames = ['O'];
+  else if (itype === 'SaltBridge_Pos') roleNames = roles.neg || [];
+  else if (itype === 'SaltBridge_Neg') roleNames = roles.pos || [];
+  else if (itype === 'HBD' || itype === 'HalogenBond') roleNames = roles.hba || [];
+  else if (itype === 'HBA') roleNames = roles.hbd || [];
+  else if (itype === 'SulfurPi') roleNames = roles.sulfur || [];
+  else if (itype.includes('Pi')) roleNames = roles.ring || roles.pos || [];
+  else roleNames = roles.hyd || [];
+
+  let rAnchors = resAtoms.filter(a => roleNames.includes(a.atom));
+  if (!rAnchors.length) rAnchors = resAtoms;
+
+  if (part === 'sidechain' && (itype.startsWith('PiStacking') || itype === 'CationPi_LigCation') && roles.ring) {
+    const ringPts = resAtoms.filter(a => roles.ring.includes(a.atom));
+    if (ringPts.length >= 5) {
+      rAnchors = [{
+        atom: 'Ring',
+        x: ringPts.reduce((s,a)=>s+a.x,0)/ringPts.length,
+        y: ringPts.reduce((s,a)=>s+a.y,0)/ringPts.length,
+        z: ringPts.reduce((s,a)=>s+a.z,0)/ringPts.length
+      }];
+    }
+  }
+
+  let lAnchors = ligAtoms.filter(a => {
+    if (itype === 'HalogenBond') return ['CL','BR','I'].includes(a.elem);
+    if (itype.includes('SaltBridge') || itype === 'HBD' || itype === 'HBA' || itype === 'CationPi_LigCation') {
+      return ['N','O','S','F','P'].includes(a.elem);
+    }
+    return true;
+  });
+  if (!lAnchors.length) lAnchors = ligAtoms;
+
+  const pairs = [];
+  const cutoff = itype.includes('Pi') ? 6.2 : (itype.includes('SaltBridge') ? 4.9 : 4.5);
+  for (const ra of rAnchors) {
+    for (const la of lAnchors) {
+      pairs.push({ d: dist3(ra, la), ra, la });
+    }
+  }
+  pairs.sort((a, b) => a.d - b.d);
+  let inCut = pairs.filter(p => p.d <= cutoff);
+  if (!inCut.length && pairs.length) inCut = [pairs[0]];
+
+  const maxLines = (itype.includes('SaltBridge') || itype === 'HBD' || itype === 'HBA') ? 2 : 1;
+  const chosen = [];
+  const usedR = new Set();
+  for (const p of inCut) {
+    if (chosen.length >= maxLines) break;
+    if (chosen.length > 0 && usedR.has(p.ra.atom) && p.d > inCut[0].d + 0.4) continue;
+    usedR.add(p.ra.atom);
+    chosen.push({ ...p, color: ITYPE_COLOR[itype] || '#facc15' });
+  }
+  return chosen;
 }
 
 function renderCurrent3D() {
@@ -545,194 +842,156 @@ function renderCurrent3D() {
   const showPocket = document.getElementById('chkPocket').checked;
   const showLabels = document.getElementById('chkLabels').checked;
 
-  const viewer = $3Dmol.createViewer(vEl, { backgroundColor: '#0b1220' });
-  const model = viewer.addModel(currentCifText, 'cif');
-  viewer.setStyle({}, {}); // hide all initially
-
-  const allAtoms = model.selectedAtoms({}).filter(a => a.elem !== 'H');
-
-  // 1. Locate target residue atoms (exact chain + res_seq, with smart fallbacks)
-  let targetAtoms = [];
-  if (ex.chain_id && ex.res_seq) {
-    targetAtoms = allAtoms.filter(a => a.chain === ex.chain_id && a.resi === ex.res_seq && a.resn === currentCtx.residue);
-    if (!targetAtoms.length) {
-      targetAtoms = allAtoms.filter(a => a.resi === ex.res_seq && a.resn === currentCtx.residue);
-    }
+  const allAtoms = parseMmCifAtoms(currentCifText);
+  if (!allAtoms.length) {
+    document.getElementById('modalSubtitle').textContent = 'Could not parse mmCIF atoms.';
+    return;
   }
 
-  // 2. Locate ligand instances matching ex.ligand_ccd & pick the copy closest to target residue
-  const ligCandidates = allAtoms.filter(a => a.resn === ex.ligand_ccd);
+  // Group all instances of ligand_ccd
+  const ccdU = (ex.ligand_ccd || '').toUpperCase();
   const ligGroups = new Map();
-  for (const a of ligCandidates) {
-    const gk = `${a.chain}|${a.resi}`;
-    if (!ligGroups.has(gk)) ligGroups.set(gk, []);
-    ligGroups.get(gk).push(a);
-  }
-
-  let ligAtoms = [];
-  if (ligGroups.size > 0) {
-    if (targetAtoms.length > 0) {
-      let bestDist = 1e9;
-      for (const grp of ligGroups.values()) {
-        for (const la of grp) {
-          for (const ta of targetAtoms) {
-            const d = dist3(la, ta);
-            if (d < bestDist) { bestDist = d; ligAtoms = grp; }
-          }
-        }
-      }
-    } else {
-      ligAtoms = Array.from(ligGroups.values())[0];
-      // Also find closest residue of type currentCtx.residue if pair exemplar lacked res_seq
-      const resGroups = new Map();
-      for (const a of allAtoms.filter(x => x.resn === currentCtx.residue)) {
-        const rk = `${a.chain}|${a.resi}`;
-        if (!resGroups.has(rk)) resGroups.set(rk, []);
-        resGroups.get(rk).push(a);
-      }
-      let bestR = 1e9;
-      for (const rgrp of resGroups.values()) {
-        for (const ra of rgrp) {
-          for (const la of ligAtoms) {
-            const d = dist3(ra, la);
-            if (d < bestR) { bestR = d; targetAtoms = rgrp; }
-          }
-        }
-      }
+  for (const a of allAtoms) {
+    if (a.resn === ccdU) {
+      const k = `${a.chain}|${a.resi}|${a.ins}`;
+      if (!ligGroups.has(k)) ligGroups.set(k, []);
+      ligGroups.get(k).push(a);
     }
   }
 
-  const targetChain = targetAtoms.length ? targetAtoms[0].chain : ex.chain_id;
-  const targetResi = targetAtoms.length ? targetAtoms[0].resi : ex.res_seq;
-  document.getElementById('modalTitle').textContent =
-    `${ex.pdb_id} (${ex.resolution ? Number(ex.resolution).toFixed(2) : '?'} A) — ${currentCtx.residue} ${targetResi} (Chain ${targetChain}) ↔ Ligand ${ex.ligand_ccd}`;
-  document.getElementById('modalSubtitle').textContent = `${currentCtx.part} · ${currentCtx.itype}`;
+  // Locate target residue 1 (exact auth_asym_id + auth_seq_id, or closest in pair mode)
+  let targetAtoms = [];
+  let ligAtoms = [];
+  if (ex.chain_id && ex.res_seq) {
+    targetAtoms = allAtoms.filter(a => !a.het && a.chain === ex.chain_id && a.resi === Number(ex.res_seq) && a.resn === currentCtx.residue);
+    if (!targetAtoms.length) {
+      targetAtoms = allAtoms.filter(a => !a.het && a.resi === Number(ex.res_seq) && a.resn === currentCtx.residue);
+    }
+  }
 
-  // 3. Surrounding 5.5 A pocket residues
-  const targetSerials = new Set(targetAtoms.map(a => a.serial));
-  const ligSerials = new Set(ligAtoms.map(a => a.serial));
+  if (targetAtoms.length && ligGroups.size > 0) {
+    let bestD = 1e9;
+    for (const grp of ligGroups.values()) {
+      for (const la of grp) {
+        for (const ta of targetAtoms) {
+          const d = dist3(la, ta);
+          if (d < bestD) { bestD = d; ligAtoms = grp; }
+        }
+      }
+    }
+  } else if (ligGroups.size > 0) {
+    // Pair mode or fallback: pick ligand copy that minimizes distance to res1 (+ res2)
+    let bestScore = 1e9;
+    for (const grp of ligGroups.values()) {
+      const c1 = findClosestResidueGroup(allAtoms, currentCtx.residue, grp, null);
+      if (!c1.length) continue;
+      let sc = Math.min(...c1.flatMap(ra => grp.map(la => dist3(ra, la))));
+      if (currentCtx.res2) {
+        const k1 = `${c1[0].chain}|${c1[0].resi}|${c1[0].ins}`;
+        const c2 = findClosestResidueGroup(allAtoms, currentCtx.res2, grp, k1);
+        if (c2.length) sc += Math.min(...c2.flatMap(ra => grp.map(la => dist3(ra, la))));
+      }
+      if (sc < bestScore) { bestScore = sc; ligAtoms = grp; targetAtoms = c1; }
+    }
+  }
+
+  let secondAtoms = [];
+  if (currentCtx.res2 && ligAtoms.length) {
+    const k1 = targetAtoms.length ? `${targetAtoms[0].chain}|${targetAtoms[0].resi}|${targetAtoms[0].ins}` : null;
+    secondAtoms = findClosestResidueGroup(allAtoms, currentCtx.res2, ligAtoms, k1);
+  }
+
+  const viewer = $3Dmol.createViewer(vEl, { backgroundColor: '#0b1220' });
+  const focusModels = [];
+
+  const t1Key = targetAtoms.length ? `${targetAtoms[0].chain}|${targetAtoms[0].resi}|${targetAtoms[0].ins}` : '';
+  const t2Key = secondAtoms.length ? `${secondAtoms[0].chain}|${secondAtoms[0].resi}|${secondAtoms[0].ins}` : '';
+  const ligKey = ligAtoms.length ? `${ligAtoms[0].chain}|${ligAtoms[0].resi}|${ligAtoms[0].ins}` : '';
+
+  // Pocket residues within 5.5 A
   const pocketResKeys = new Set();
   if (ligAtoms.length) {
     for (const a of allAtoms) {
-      if (a.hetflag || targetSerials.has(a.serial) || ligSerials.has(a.serial)) continue;
+      if (a.het) continue;
+      const rk = `${a.chain}|${a.resi}|${a.ins}`;
+      if (rk === t1Key || rk === t2Key || rk === ligKey) continue;
       for (const la of ligAtoms) {
-        if (dist3(a, la) <= 5.5) {
-          pocketResKeys.add(`${a.chain}|${a.resi}`);
-          break;
-        }
+        if (dist3(a, la) <= 5.5) { pocketResKeys.add(rk); break; }
       }
     }
   }
   if (showPocket && pocketResKeys.size > 0) {
-    const pocketSerials = allAtoms
-      .filter(a => pocketResKeys.has(`${a.chain}|${a.resi}`))
-      .map(a => a.serial);
-    viewer.setStyle({ serial: pocketSerials }, {
-      stick: { radius: 0.08, colorscheme: 'grayCarbon', opacity: 0.45 },
-      line: { color: '#475569', opacity: 0.5 }
-    });
+    const pAtoms = allAtoms.filter(a => !a.het && pocketResKeys.has(`${a.chain}|${a.resi}|${a.ins}`));
+    const mP = viewer.addModel(atomsToPdbBlock(pAtoms), 'pdb');
+    mP.setStyle({}, { stick: { radius: 0.08, colorscheme: 'grayCarbon', opacity: 0.45 }, line: { color: '#475569', opacity: 0.5 } });
   }
 
-  // 4. Target Amino Acid (bold cyan sticks) & Crystal Ligand (bold emerald sticks)
   if (targetAtoms.length) {
-    viewer.setStyle({ serial: Array.from(targetSerials) }, {
-      stick: { radius: 0.22, colorscheme: 'cyanCarbon' },
-      sphere: { scale: 0.22, colorscheme: 'cyanCarbon' }
-    });
+    const mT1 = viewer.addModel(atomsToPdbBlock(targetAtoms), 'pdb');
+    mT1.setStyle({}, { stick: { radius: 0.22, colorscheme: 'cyanCarbon' }, sphere: { scale: 0.22, colorscheme: 'cyanCarbon' } });
+    focusModels.push(mT1);
+    if (showLabels) {
+      viewer.addLabel(`${targetAtoms[0].resn} ${targetAtoms[0].resi} (${targetAtoms[0].chain})`, {
+        position: { x: targetAtoms[0].x, y: targetAtoms[0].y + 0.9, z: targetAtoms[0].z },
+        fontSize: 12, fontColor: '#7dd3fc', backgroundColor: '#0f172a',
+        backgroundOpacity: 0.78, borderColor: '#38bdf8', borderThickness: 1
+      });
+    }
   }
+
+  if (secondAtoms.length) {
+    const mT2 = viewer.addModel(atomsToPdbBlock(secondAtoms), 'pdb');
+    mT2.setStyle({}, { stick: { radius: 0.22, colorscheme: 'magentaCarbon' }, sphere: { scale: 0.22, colorscheme: 'magentaCarbon' } });
+    focusModels.push(mT2);
+    if (showLabels) {
+      viewer.addLabel(`${secondAtoms[0].resn} ${secondAtoms[0].resi} (${secondAtoms[0].chain})`, {
+        position: { x: secondAtoms[0].x, y: secondAtoms[0].y + 0.9, z: secondAtoms[0].z },
+        fontSize: 12, fontColor: '#f5d0fe', backgroundColor: '#0f172a',
+        backgroundOpacity: 0.78, borderColor: '#e879f9', borderThickness: 1
+      });
+    }
+  }
+
   if (ligAtoms.length) {
-    viewer.setStyle({ serial: Array.from(ligSerials) }, {
-      stick: { radius: 0.23, colorscheme: 'greenCarbon' },
-      sphere: { scale: 0.23, colorscheme: 'greenCarbon' }
-    });
+    const ccdBonds = parseCcdBonds(currentCcdText);
+    const sdf = ligandToSdfBlock(ligAtoms, ccdBonds);
+    const mL = sdf ? viewer.addModel(sdf, 'sdf') : viewer.addModel(atomsToPdbBlock(ligAtoms), 'pdb');
+    mL.setStyle({}, { stick: { radius: 0.23, colorscheme: 'greenCarbon' }, sphere: { scale: 0.23, colorscheme: 'greenCarbon' } });
+    focusModels.push(mL);
   }
 
-  // 5. Compute real 3D dashed interaction vectors between residue role atoms & ligand atoms
-  const roles = AA_ROLES[currentCtx.residue] || {};
-  const itype = currentCtx.itype;
-  let roleNames = [];
-  if (currentCtx.part === 'backbone_N') roleNames = ['N'];
-  else if (currentCtx.part === 'backbone_O') roleNames = ['O'];
-  else if (itype === 'SaltBridge_Pos') roleNames = roles.neg || [];
-  else if (itype === 'SaltBridge_Neg') roleNames = roles.pos || [];
-  else if (itype === 'HBD' || itype === 'HalogenBond') roleNames = roles.hba || [];
-  else if (itype === 'HBA') roleNames = roles.hbd || [];
-  else if (itype === 'SulfurPi') roleNames = roles.sulfur || [];
-  else if (itype.includes('Pi')) roleNames = roles.ring || roles.pos || [];
-  else roleNames = roles.hyd || [];
-
-  let rAnchors = targetAtoms.filter(a => roleNames.includes(a.atom));
-  if (!rAnchors.length) rAnchors = targetAtoms;
-
-  // For aromatic ring-centroid interactions on the residue side, add ring centroid anchor
-  if (currentCtx.part === 'sidechain' && (itype.startsWith('PiStacking') || itype === 'CationPi_LigCation') && roles.ring) {
-    const ringPts = targetAtoms.filter(a => roles.ring.includes(a.atom));
-    if (ringPts.length >= 5) {
-      const cx = ringPts.reduce((s,a)=>s+a.x,0)/ringPts.length;
-      const cy = ringPts.reduce((s,a)=>s+a.y,0)/ringPts.length;
-      const cz = ringPts.reduce((s,a)=>s+a.z,0)/ringPts.length;
-      rAnchors = [{ atom: 'Ring', x: cx, y: cy, z: cz }];
-    }
-  }
-
-  let lAnchors = ligAtoms.filter(a => {
-    if (itype === 'HalogenBond') return ['CL','BR','I','Cl','Br'].includes(a.elem);
-    if (itype.includes('SaltBridge') || itype === 'HBD' || itype === 'HBA' || itype === 'CationPi_LigCation') {
-      return ['N','O','S','F','P'].includes(a.elem.toUpperCase());
-    }
-    return true;
-  });
-  if (!lAnchors.length) lAnchors = ligAtoms;
-
-  const pairs = [];
-  const cutoff = itype.includes('Pi') ? 5.8 : (itype.includes('SaltBridge') ? 4.6 : 4.2);
-  for (const ra of rAnchors) {
-    for (const la of lAnchors) {
-      const d = dist3(ra, la);
-      if (d <= cutoff) pairs.push({ d, ra, la });
-    }
-  }
-  pairs.sort((a, b) => a.d - b.d);
-  const maxLines = (itype.includes('SaltBridge') || itype === 'HBD' || itype === 'HBA') ? 2 : 1;
   const chosen = [];
-  const usedR = new Set();
-  for (const p of pairs) {
-    if (chosen.length >= maxLines) break;
-    if (chosen.length > 0 && usedR.has(p.ra.atom) && p.d > pairs[0].d + 0.4) continue;
-    usedR.add(p.ra.atom);
-    chosen.push(p);
+  if (targetAtoms.length && ligAtoms.length) {
+    chosen.push(...computeDashedContacts(targetAtoms, currentCtx.residue, currentCtx.part, currentCtx.itype, ligAtoms));
+  }
+  if (secondAtoms.length && ligAtoms.length) {
+    chosen.push(...computeDashedContacts(secondAtoms, currentCtx.res2, currentCtx.part2 || 'sidechain', currentCtx.itype2 || 'HBD', ligAtoms));
   }
 
-  const color = ITYPE_COLOR[itype] || '#facc15';
   for (const c of chosen) {
     viewer.addCylinder({
       start: { x: c.ra.x, y: c.ra.y, z: c.ra.z },
       end: { x: c.la.x, y: c.la.y, z: c.la.z },
       radius: 0.06, fromCap: 1, toCap: 1,
-      dashed: true, dashLength: 0.22, gapLength: 0.16, color
+      dashed: true, dashLength: 0.22, gapLength: 0.16, color: c.color
     });
     if (showLabels) {
       viewer.addLabel(`${c.ra.atom}···${c.la.atom} ${c.d.toFixed(2)} A`, {
         position: { x: (c.ra.x+c.la.x)/2, y: (c.ra.y+c.la.y)/2, z: (c.ra.z+c.la.z)/2 },
-        fontSize: 11, fontColor: color, backgroundColor: '#0f172a', backgroundOpacity: 0.85
+        fontSize: 11, fontColor: c.color, backgroundColor: '#0f172a', backgroundOpacity: 0.85
       });
     }
   }
 
-  if (showLabels && targetAtoms.length) {
-    const ta0 = chosen.length ? chosen[0].ra : targetAtoms[0];
-    viewer.addLabel(`${currentCtx.residue} ${targetResi} (${targetChain})`, {
-      position: { x: ta0.x, y: ta0.y + 0.9, z: ta0.z },
-      fontSize: 12, fontColor: '#7dd3fc', backgroundColor: '#0f172a',
-      backgroundOpacity: 0.78, borderColor: '#38bdf8', borderThickness: 1
-    });
-  }
+  const t1Title = targetAtoms.length ? `${targetAtoms[0].resn} ${targetAtoms[0].resi} (${targetAtoms[0].chain})` : currentCtx.residue;
+  const t2Title = secondAtoms.length ? ` + ${secondAtoms[0].resn} ${secondAtoms[0].resi} (${secondAtoms[0].chain})` : '';
+  document.getElementById('modalTitle').textContent =
+    `${ex.pdb_id} (${ex.resolution ? Number(ex.resolution).toFixed(2) : '?'} A) — ${t1Title}${t2Title} ↔ ${ccdU}`;
+  document.getElementById('modalSubtitle').textContent = `${currentCtx.part} · ${currentCtx.itype}`;
 
   viewer.resize();
-  const focusSerials = [...Array.from(targetSerials), ...Array.from(ligSerials)];
-  if (focusSerials.length) {
-    viewer.zoomTo({ serial: focusSerials });
-    viewer.zoom(0.82);
+  if (focusModels.length) {
+    try { viewer.zoomTo({ model: focusModels }); viewer.zoom(0.84); } catch (e) { viewer.zoomTo(); }
   } else {
     viewer.zoomTo();
   }
@@ -740,7 +999,7 @@ function renderCurrent3D() {
 
   const cSummary = chosen.map(c => `${c.ra.atom}···${c.la.atom} (${c.d.toFixed(2)} A)`).join(' | ');
   document.getElementById('modalMeta').textContent =
-    `Pocket context: ${pocketResKeys.size} surrounding residues | Contacts: ${cSummary || (ex.distance ? ex.distance + ' A' : 'N/A')} | Fragment: ${currentCtx.attachment_smiles}`;
+    `Pocket context: ${pocketResKeys.size} surrounding residues | Contacts: ${cSummary || 'N/A'} | Fragment: ${currentCtx.attachment_smiles}`;
 }
 
 function closeModal() { document.getElementById('modalBg').style.display = 'none'; }
