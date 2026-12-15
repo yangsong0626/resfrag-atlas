@@ -1,0 +1,893 @@
+"""Export ResFrag Atlas SQLite DB to a 100% serverless static site for GitHub Pages.
+
+Architecture of exported `docs/` site:
+  - `docs/.nojekyll`: bypasses Jekyll on GitHub Pages
+  - `docs/index.html`: standalone SPA using RDKit.js (WASM) for client-side highlighted 2D SVGs
+    and 3Dmol.js fetching real `.cif` structures directly from `files.rcsb.org` (CORS-enabled)
+  - `docs/data/overview.json`: full-RCSB metadata & per-amino-acid hit counts
+  - `docs/data/aa/{RES}.json`: sharded per-amino-acid fragment stats + top-3 PDB exemplars
+  - `docs/data/pairs/{RES1}.json`: sharded dual-residue bridging fragment stats
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from resfrag.data.amino_acids import STANDARD_20_AAS
+from resfrag.query.engine import ResFragQueryEngine
+
+logger = logging.getLogger(__name__)
+
+
+_STATIC_INDEX_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ResFrag Atlas — RCSB PDB Residue-Fragment Dictionary</title>
+<script src="https://3Dmol.org/build/3Dmol-min.js"></script>
+<script src="https://unpkg.com/@rdkit/rdkit/dist/RDKit_minimal.js"></script>
+<style>
+  :root {
+    --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f1f5f9;
+    --accent:#38bdf8; --coral:#fb923c; --teal:#2dd4bf; --border:#334155;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:16px 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+  header h1 { margin:0; font-size:20px; letter-spacing:0.3px; }
+  header .meta { font-size:13px; color:var(--muted); margin-top:2px; }
+  .tabs { display:flex; gap:8px; align-items:center; }
+  .tab { background:var(--card); border:1px solid var(--border); color:var(--text); padding:7px 14px; border-radius:8px; cursor:pointer; font-size:13px; text-decoration:none; }
+  .tab.active { background:var(--accent); color:#0f172a; font-weight:600; border-color:var(--accent); }
+  main { max-width:1400px; margin:0 auto; padding:18px 24px; }
+  .aa-grid { display:grid; grid-template-columns:repeat(10, minmax(70px,1fr)); gap:8px; margin-bottom:16px; }
+  @media (max-width:900px) { .aa-grid { grid-template-columns:repeat(5, 1fr); } }
+  .aa-btn { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:8px 6px; text-align:center; cursor:pointer; transition:.15s; color:var(--text); }
+  .aa-btn:hover { border-color:var(--accent); transform:translateY(-1px); }
+  .aa-btn.active { border-color:var(--accent); box-shadow:0 0 0 2px rgba(56,189,248,.35); }
+  .aa-btn .code { font-weight:700; font-size:15px; }
+  .aa-btn .sub { font-size:11px; color:var(--muted); margin-top:2px; }
+  .cat-acidic { border-top:3px solid #f87171; }
+  .cat-basic { border-top:3px solid #60a5fa; }
+  .cat-aromatic { border-top:3px solid #c084fc; }
+  .cat-polar { border-top:3px solid #34d399; }
+  .cat-hydrophobic { border-top:3px solid #fbbf24; }
+  .cat-special { border-top:3px solid #94a3b8; }
+  .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--card); padding:12px 14px; border-radius:10px; border:1px solid var(--border); margin-bottom:18px; }
+  .controls label { font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
+  .controls select, .controls input { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:13px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; }
+  .card .svg-wrap { background:#fff; min-height:175px; display:flex; justify-content:center; align-items:center; padding:6px; position:relative; }
+  .card .svg-wrap svg { max-width:100%; height:auto; }
+  .card .badge { position:absolute; top:6px; left:6px; background:#0f172a; color:#fff; font-size:11px; padding:2px 7px; border-radius:99px; opacity:.9; }
+  .card .body { padding:10px 12px; font-size:12px; display:flex; flex-direction:column; gap:6px; }
+  .smiles { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; color:var(--teal); word-break:break-all; }
+  .metrics { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { background:#0f172a; border:1px solid var(--border); padding:2px 7px; border-radius:6px; font-size:11px; }
+  .chip.hi { border-color:var(--coral); color:var(--coral); }
+  .card-actions { display:flex; justify-content:space-between; align-items:center; margin-top:4px; gap:6px; }
+  .btn-sm { background:#0f172a; color:var(--accent); border:1px solid var(--border); padding:4px 9px; border-radius:6px; cursor:pointer; font-size:11px; text-decoration:none; }
+  .btn-sm:hover { border-color:var(--accent); }
+  .legend { font-size:12px; color:var(--muted); margin-bottom:10px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+  .dot-coral { display:inline-block; width:10px; height:10px; border-radius:50%; background:#faa977; margin-right:4px; }
+  .dot-teal { display:inline-block; width:10px; height:10px; border-radius:50%; background:#8ce0d9; margin-right:4px; }
+  .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.78); display:none; align-items:center; justify-content:center; z-index:99; }
+  .modal { background:var(--card); border:1px solid var(--border); border-radius:12px; width:min(900px, 95vw); padding:16px; }
+  #viewer3d { width:100%; height:440px; background:#0b1220; border-radius:8px; position:relative; border:1px solid var(--border); }
+  .modal-toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin:8px 0 10px; font-size:12px; }
+  .ex-pills { display:flex; flex-wrap:wrap; gap:6px; }
+  .ex-pill { background:#0f172a; color:var(--text); border:1px solid var(--border); padding:4px 10px; border-radius:99px; cursor:pointer; font-size:11px; }
+  .ex-pill.active { background:var(--accent); color:#0f172a; font-weight:600; border-color:var(--accent); }
+  .toggles { display:flex; flex-wrap:wrap; gap:10px; color:var(--muted); align-items:center; }
+  .toggles label { display:flex; align-items:center; gap:4px; cursor:pointer; }
+  .legend3d { display:flex; flex-wrap:wrap; gap:14px; font-size:11px; color:var(--muted); margin-top:8px; align-items:center; }
+  .sw { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:4px; vertical-align:middle; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>ResFrag Atlas <span style="color:var(--accent);font-weight:400;font-size:14px;">Full-RCSB PDB Residue-Fragment Dictionary</span></h1>
+    <div class="meta" id="dbMeta">Loading full-RCSB atlas...</div>
+  </div>
+  <div class="tabs">
+    <button class="tab active" id="tabSingle" onclick="switchTab('single')">20-AA Dictionary</button>
+    <button class="tab" id="tabPair" onclick="switchTab('pair')">Dual-Residue Bridges</button>
+    <a class="tab" target="_blank" href="https://github.com/yangsong0626/resfrag-atlas">GitHub</a>
+  </div>
+</header>
+
+<main>
+  <section id="viewSingle">
+    <div class="aa-grid" id="aaGrid"></div>
+    <div class="controls">
+      <label>Part
+        <select id="partSel" onchange="renderSingleCards()">
+          <option value="sidechain" selected>Sidechain</option>
+          <option value="backbone_N">Backbone N (HBD)</option>
+          <option value="backbone_O">Backbone O (HBA)</option>
+        </select>
+      </label>
+      <label>Interaction
+        <select id="itypeSel" onchange="renderSingleCards()">
+          <option value="">All interactions</option>
+          <option value="SaltBridge_Pos">SaltBridge_Pos</option>
+          <option value="SaltBridge_Neg">SaltBridge_Neg</option>
+          <option value="HBD">HBD (Lig donor)</option>
+          <option value="HBA">HBA (Lig acceptor)</option>
+          <option value="PiStacking_Parallel">PiStacking_Parallel</option>
+          <option value="PiStacking_TShaped">PiStacking_TShaped</option>
+          <option value="CationPi_LigCation">CationPi_LigCation</option>
+          <option value="CationPi_ResCation">CationPi_ResCation</option>
+          <option value="HalogenBond">HalogenBond</option>
+          <option value="SulfurPi">SulfurPi</option>
+          <option value="Hydrophobic">Hydrophobic</option>
+        </select>
+      </label>
+      <label>Granularity
+        <select id="levelSel" onchange="renderSingleCards()">
+          <option value="building_block" selected>Building Block ([*] exit)</option>
+          <option value="motif">Functional Motif</option>
+          <option value="ring_core">Ring Core</option>
+        </select>
+      </label>
+      <label>Sort By
+        <select id="sortSel" onchange="renderSingleCards()">
+          <option value="balanced" selected>Balanced (Support + PMI)</option>
+          <option value="pmi">Specificity (PMI)</option>
+          <option value="frequency">Cluster Frequency</option>
+        </select>
+      </label>
+      <label>Min Clusters
+        <input id="minCl" type="number" value="5" min="1" max="500" style="width:76px" onchange="renderSingleCards()" />
+      </label>
+      <label>Max MW
+        <input id="maxMw" type="number" value="300" min="50" max="900" style="width:82px" onchange="renderSingleCards()" />
+      </label>
+      <label>Top K
+        <select id="topKSel" onchange="renderSingleCards()">
+          <option value="24">24</option>
+          <option value="48" selected>48</option>
+          <option value="96">96</option>
+        </select>
+      </label>
+    </div>
+    <div class="legend">
+      <div><span class="dot-coral"></span>Interacting atoms highlighted &nbsp;|&nbsp; <span class="dot-teal"></span><code>[*]</code> Synthetic exit vectors</div>
+      <div id="rdkitStatus" style="color:var(--accent)">Initializing RDKit.js 2D engine...</div>
+    </div>
+    <div class="cards" id="cardsSingle"></div>
+  </section>
+
+  <section id="viewPair" class="hidden">
+    <div class="controls">
+      <label>Residue 1 <select id="pairR1" onchange="loadAndRenderPair()"></select></label>
+      <label>Residue 2 <select id="pairR2" onchange="renderPairCards()"></select></label>
+      <label>Min Clusters <input id="pairMinCl" type="number" value="3" min="1" style="width:76px" onchange="renderPairCards()" /></label>
+      <button class="tab active" onclick="loadAndRenderPair()">Search Bridges</button>
+    </div>
+    <div class="cards" id="cardsPair"></div>
+  </section>
+</main>
+
+<div class="modal-bg" id="modalBg" onclick="if(event.target===this) closeModal()">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+      <div>
+        <strong id="modalTitle">Real PDB 3D Interaction View</strong>
+        <span id="modalSubtitle" style="font-size:12px;color:var(--muted);margin-left:8px;"></span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <a id="rcsbLink" class="btn-sm" target="_blank" href="#">Open on RCSB</a>
+        <button class="btn-sm" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+    <div class="modal-toolbar">
+      <div class="ex-pills" id="exPills"></div>
+      <div class="toggles">
+        <label><input type="checkbox" id="chkPocket" checked onchange="renderCurrent3D()" /> Pocket (5.5 A)</label>
+        <label><input type="checkbox" id="chkLabels" checked onchange="renderCurrent3D()" /> Distance Labels</label>
+      </div>
+    </div>
+    <div id="viewer3d"></div>
+    <div class="legend3d">
+      <span><span class="sw" style="background:#38bdf8"></span>Target Amino Acid</span>
+      <span><span class="sw" style="background:#10b981"></span>Crystal Ligand / Fragment</span>
+      <span><span class="sw" style="background:#475569"></span>Pocket Context (5.5 A)</span>
+      <span><span class="sw" style="background:#facc15"></span>H-Bond / <span class="sw" style="background:#f472b6"></span>Salt Bridge / <span class="sw" style="background:#c084fc"></span>Pi / <span class="sw" style="background:#22d3ee"></span>Halogen</span>
+    </div>
+    <div id="modalMeta" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
+  </div>
+</div>
+
+<script>
+const AAS = [
+  ['ASP','acidic'],['GLU','acidic'],
+  ['ARG','basic'],['LYS','basic'],['HIS','aromatic'],
+  ['PHE','aromatic'],['TYR','aromatic'],['TRP','aromatic'],
+  ['SER','polar'],['THR','polar'],['ASN','polar'],['GLN','polar'],
+  ['ALA','hydrophobic'],['VAL','hydrophobic'],['LEU','hydrophobic'],['ILE','hydrophobic'],['MET','hydrophobic'],
+  ['CYS','special'],['PRO','special'],['GLY','special']
+];
+
+const AA_ROLES = {
+  ASP: { neg:['OD1','OD2'], hba:['OD1','OD2'], hyd:['CB'] },
+  GLU: { neg:['OE1','OE2'], hba:['OE1','OE2'], hyd:['CB','CG'] },
+  ARG: { pos:['NH1','NH2','NE','CZ'], hbd:['NH1','NH2','NE'], hyd:['CB','CG','CD'] },
+  LYS: { pos:['NZ'], hbd:['NZ'], hyd:['CB','CG','CD','CE'] },
+  HIS: { pos:['ND1','NE2'], hbd:['ND1','NE2'], hba:['ND1','NE2'], ring:['CG','ND1','CE1','NE2','CD2'] },
+  PHE: { ring:['CG','CD1','CE1','CZ','CE2','CD2'], hyd:['CB','CG','CD1','CD2','CE1','CE2','CZ'] },
+  TYR: { hbd:['OH'], hba:['OH'], ring:['CG','CD1','CE1','CZ','CE2','CD2'], hyd:['CB','CG','CD1','CD2','CE1','CE2'] },
+  TRP: { hbd:['NE1'], ring:['CG','CD1','NE1','CE2','CD2','CZ2','CH2','CZ3','CE3'], hyd:['CB','CG','CD1','CD2','CE2','CE3','CZ2','CZ3','CH2'] },
+  SER: { hbd:['OG'], hba:['OG'], hyd:['CB'] },
+  THR: { hbd:['OG1'], hba:['OG1'], hyd:['CB','CG2'] },
+  ASN: { hbd:['ND2'], hba:['OD1'], hyd:['CB'] },
+  GLN: { hbd:['NE2'], hba:['OE1'], hyd:['CB','CG'] },
+  CYS: { hbd:['SG'], hba:['SG'], sulfur:['SG'], hyd:['CB'] },
+  MET: { hba:['SD'], sulfur:['SD'], hyd:['CB','CG','CE'] },
+  ALA: { hyd:['CB'] }, VAL: { hyd:['CB','CG1','CG2'] },
+  LEU: { hyd:['CB','CG','CD1','CD2'] }, ILE: { hyd:['CB','CG1','CG2','CD1'] },
+  PRO: { hyd:['CB','CG','CD'] }, GLY: { hyd:['CA'] }
+};
+
+const ITYPE_COLOR = {
+  HBD:'#facc15', HBA:'#facc15',
+  SaltBridge_Pos:'#f472b6', SaltBridge_Neg:'#f472b6',
+  PiStacking_Parallel:'#c084fc', PiStacking_TShaped:'#c084fc',
+  CationPi_LigCation:'#a78bfa', CationPi_ResCation:'#a78bfa',
+  HalogenBond:'#22d3ee', SulfurPi:'#fbbf24', Hydrophobic:'#fb923c'
+};
+
+let RDKitMod = null;
+const svgCache = new Map();
+const aaDataCache = new Map();
+const pairDataCache = new Map();
+const cifTextCache = new Map();
+
+let selectedAA = 'ASP';
+let currentExemplars = [];
+let currentCtx = null;
+let currentCifText = null;
+
+// Initialize RDKit.js WASM asynchronously
+if (window.initRDKitModule) {
+  window.initRDKitModule().then(mod => {
+    RDKitMod = mod;
+    const st = document.getElementById('rdkitStatus');
+    st.textContent = 'RDKit.js 2D engine ready';
+    setTimeout(() => { st.style.display = 'none'; }, 1800);
+    // Re-render visible cards once WASM finishes initializing
+    renderSingleCards();
+    if (!document.getElementById('viewPair').classList.contains('hidden')) renderPairCards();
+  }).catch(() => {
+    document.getElementById('rdkitStatus').textContent = 'RDKit.js unavailable — displaying SMILES';
+  });
+}
+
+function renderHighlightedSVG(smiles, contactIdxs) {
+  const key = smiles + '|' + (contactIdxs || []).join(',');
+  if (svgCache.has(key)) return svgCache.get(key);
+  if (!RDKitMod) {
+    return `<div style="padding:16px;color:#334155;font-size:12px;font-family:monospace;text-align:center;">${smiles}</div>`;
+  }
+  let mol = null;
+  try {
+    mol = RDKitMod.get_mol(smiles);
+    if (!mol || !mol.is_valid()) {
+      return `<div style="padding:16px;color:#334155;font-size:12px;">${smiles}</div>`;
+    }
+    const qjson = JSON.parse(mol.get_json());
+    const atomsArr = ((qjson.molecules || [])[0] || {}).atoms || [];
+    const hlAtoms = [];
+    const hlColors = {};
+    for (const idx of (contactIdxs || [])) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < atomsArr.length) {
+        hlAtoms.push(idx);
+        hlColors[idx] = [0.98, 0.72, 0.52];
+      }
+    }
+    // Highlight [*] dummy exit vectors (atomic num 0 / symbol '*' or 'R') in soft teal
+    atomsArr.forEach((a, idx) => {
+      if (!a.z || a.z === 0) {
+        if (!hlColors[idx]) hlAtoms.push(idx);
+        hlColors[idx] = [0.55, 0.88, 0.85];
+      }
+    });
+    const details = JSON.stringify({
+      width: 260,
+      height: 165,
+      clearBackground: true,
+      bondLineWidth: 1.6,
+      atoms: hlAtoms,
+      highlightAtomColors: hlColors
+    });
+    const svg = mol.get_svg_with_highlights(details);
+    svgCache.set(key, svg);
+    return svg;
+  } catch (e) {
+    return `<div style="padding:16px;color:#334155;font-size:12px;">${smiles}</div>`;
+  } finally {
+    if (mol) mol.delete();
+  }
+}
+
+async function init() {
+  const ov = await (await fetch('./data/overview.json')).json();
+  const m = ov.metadata || {};
+  document.getElementById('dbMeta').textContent =
+    `PDBs: ${Number(m.unique_pdbs||0).toLocaleString()} | 30% Clusters: ${Number(m.unique_clusters||0).toLocaleString()} | Fragments: ${Number(m.unique_fragments||0).toLocaleString()} | Dual-Residue Bridges: ${Number(m.pair_buckets||0).toLocaleString()}`;
+
+  const aaCounts = {};
+  for (const r of (ov.amino_acids || [])) aaCounts[r.residue] = r.druglike_cluster_hits;
+
+  const grid = document.getElementById('aaGrid');
+  const p1 = document.getElementById('pairR1');
+  const p2 = document.getElementById('pairR2');
+  AAS.forEach(([code, cat]) => {
+    const b = document.createElement('button');
+    b.className = `aa-btn cat-${cat}` + (code === selectedAA ? ' active' : '');
+    b.dataset.aa = code;
+    b.innerHTML = `<div class="code">${code}</div><div class="sub">${Number(aaCounts[code]||0).toLocaleString()} hits</div>`;
+    b.onclick = () => {
+      selectedAA = code;
+      document.querySelectorAll('.aa-btn').forEach(x => x.classList.toggle('active', x.dataset.aa === code));
+      loadAndRenderAA(code);
+    };
+    grid.appendChild(b);
+    p1.add(new Option(code, code, code === 'ARG', code === 'ARG'));
+    p2.add(new Option(code, code, code === 'TYR', code === 'TYR'));
+  });
+  await loadAndRenderAA(selectedAA);
+}
+
+async function getAAData(aa) {
+  if (!aaDataCache.has(aa)) {
+    const data = await (await fetch(`./data/aa/${aa}.json`)).json();
+    aaDataCache.set(aa, data);
+  }
+  return aaDataCache.get(aa);
+}
+
+async function loadAndRenderAA(aa) {
+  await getAAData(aa);
+  renderSingleCards();
+}
+
+function renderSingleCards() {
+  const raw = aaDataCache.get(selectedAA) || [];
+  const part = document.getElementById('partSel').value;
+  const itype = document.getElementById('itypeSel').value;
+  const level = document.getElementById('levelSel').value;
+  const sortBy = document.getElementById('sortSel').value;
+  const minCl = Number(document.getElementById('minCl').value || 1);
+  const maxMw = Number(document.getElementById('maxMw').value || 9999);
+  const topK = Number(document.getElementById('topKSel').value || 48);
+
+  let rows = raw.filter(r =>
+    r.part === part &&
+    r.frag_level === level &&
+    (!itype || r.interaction_type === itype) &&
+    r.nr_count >= minCl &&
+    r.mw <= maxMw
+  );
+
+  rows.sort((a, b) => {
+    if (sortBy === 'pmi') return (b.pmi_score - a.pmi_score) || (b.nr_count - a.nr_count);
+    if (sortBy === 'frequency') return (b.nr_count - a.nr_count) || (b.pmi_score - a.pmi_score);
+    return (b.balanced_score - a.balanced_score) || (b.nr_count - a.nr_count);
+  });
+  rows = rows.slice(0, topK);
+
+  const box = document.getElementById('cardsSingle');
+  if (!rows.length) {
+    box.innerHTML = '<div style="color:var(--muted)">No matching fragments for these filters. Try lowering Min Clusters.</div>';
+    return;
+  }
+
+  box.innerHTML = rows.map((r, idx) => {
+    const svg = renderHighlightedSVG(r.attachment_smiles, r.contact_atom_idxs);
+    const ex = (r.exemplars || [])[0];
+    const exLink = ex
+      ? `<a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${ex.pdb_id}">${ex.pdb_id}:${ex.ligand_ccd} (${Number(ex.resolution||0).toFixed(2)}A)</a>`
+      : '';
+    const payload = encodeURIComponent(JSON.stringify({
+      residue: selectedAA,
+      part: r.part,
+      itype: r.interaction_type,
+      smiles: r.smiles,
+      attachment_smiles: r.attachment_smiles,
+      exemplars: r.exemplars || []
+    }));
+    return `<div class="card">
+      <div class="svg-wrap">
+        <span class="badge">${r.interaction_type}</span>
+        ${svg}
+      </div>
+      <div class="body">
+        <div class="smiles">${r.attachment_smiles}</div>
+        <div class="metrics">
+          <span class="chip hi">${r.nr_count} clusters</span>
+          <span class="chip">PMI ${r.pmi_score>=0?'+':''}${r.pmi_score.toFixed(2)}</span>
+          <span class="chip">O/E ${r.enrichment_ratio.toFixed(1)}x</span>
+          <span class="chip">MW ${Math.round(r.mw)}</span>
+          <span class="chip">cLogP ${r.clogp.toFixed(1)}</span>
+          <span class="chip">SA ${r.sa_score.toFixed(1)}</span>
+        </div>
+        <div class="card-actions">
+          ${exLink}
+          ${ex ? `<button class="btn-sm" onclick="open3DFromPayload('${payload}')">3D Interaction</button>` : ''}
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function switchTab(t) {
+  document.getElementById('viewSingle').classList.toggle('hidden', t !== 'single');
+  document.getElementById('viewPair').classList.toggle('hidden', t !== 'pair');
+  document.getElementById('tabSingle').classList.toggle('active', t === 'single');
+  document.getElementById('tabPair').classList.toggle('active', t === 'pair');
+  if (t === 'pair') loadAndRenderPair();
+}
+
+async function loadAndRenderPair() {
+  const r1 = document.getElementById('pairR1').value;
+  if (!pairDataCache.has(r1)) {
+    const data = await (await fetch(`./data/pairs/${r1}.json`)).json();
+    pairDataCache.set(r1, data);
+  }
+  renderPairCards();
+}
+
+function renderPairCards() {
+  const r1 = document.getElementById('pairR1').value;
+  const r2 = document.getElementById('pairR2').value;
+  const minCl = Number(document.getElementById('pairMinCl').value || 1);
+  const all = pairDataCache.get(r1) || [];
+  const rows = all.filter(r =>
+    ((r.res1 === r1 && r.res2 === r2) || (r.res1 === r2 && r.res2 === r1)) &&
+    r.nr_count >= minCl
+  ).slice(0, 48);
+
+  const box = document.getElementById('cardsPair');
+  if (!rows.length) {
+    box.innerHTML = '<div style="color:var(--muted)">No bridging fragments found for this residue pair at current Min Clusters.</div>';
+    return;
+  }
+  box.innerHTML = rows.map(r => {
+    const svg = renderHighlightedSVG(r.attachment_smiles, []);
+    const payload = encodeURIComponent(JSON.stringify({
+      residue: r.res1,
+      part: r.part1,
+      itype: r.itype1,
+      smiles: r.smiles,
+      attachment_smiles: r.attachment_smiles,
+      exemplars: r.exemplar_pdb ? [{
+        pdb_id: r.exemplar_pdb,
+        chain_id: r.exemplar_chain || '',
+        res_seq: r.exemplar_res_seq || 0,
+        ligand_ccd: r.exemplar_ccd,
+        resolution: r.median_resolution
+      }] : []
+    }));
+    return `<div class="card">
+      <div class="svg-wrap">
+        <span class="badge">${r.res1}(${r.itype1}) + ${r.res2}(${r.itype2})</span>
+        ${svg}
+      </div>
+      <div class="body">
+        <div class="smiles">${r.attachment_smiles}</div>
+        <div class="metrics">
+          <span class="chip hi">${r.nr_count} clusters</span>
+          <span class="chip">MW ${Math.round(r.mw)}</span>
+          <span class="chip">cLogP ${r.clogp.toFixed(1)}</span>
+          <span class="chip">TPSA ${Math.round(r.tpsa)}</span>
+        </div>
+        <div class="card-actions">
+          <a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${r.exemplar_pdb}">${r.exemplar_pdb}:${r.exemplar_ccd}</a>
+          ${r.exemplar_pdb ? `<button class="btn-sm" onclick="open3DFromPayload('${payload}')">3D Interaction</button>` : ''}
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function dist3(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+  return Math.sqrt(dx*dx + dy*dy + dz*dz);
+}
+
+async function open3DFromPayload(encoded) {
+  const ctx = JSON.parse(decodeURIComponent(encoded));
+  currentCtx = ctx;
+  currentExemplars = ctx.exemplars || [];
+  document.getElementById('modalBg').style.display = 'flex';
+  document.getElementById('exPills').innerHTML = currentExemplars.map((ex, i) =>
+    `<button class="ex-pill${i===0?' active':''}" onclick="loadExemplarCif(${i})">${ex.pdb_id}:${ex.ligand_ccd} (${Number(ex.resolution||0).toFixed(2)} A)</button>`
+  ).join('');
+  await loadExemplarCif(0);
+}
+
+async function loadExemplarCif(idx) {
+  document.querySelectorAll('.ex-pill').forEach((el, i) => el.classList.toggle('active', i === idx));
+  const ex = currentExemplars[idx];
+  currentCtx._activeEx = ex;
+  const pdbU = ex.pdb_id.toUpperCase();
+  document.getElementById('rcsbLink').href = `https://www.rcsb.org/structure/${pdbU}`;
+  document.getElementById('modalTitle').textContent = `Fetching ${pdbU}.cif directly from RCSB PDB...`;
+  document.getElementById('modalSubtitle').textContent = `${currentCtx.residue} · ${currentCtx.itype}`;
+  document.getElementById('viewer3d').innerHTML = '';
+
+  try {
+    if (!cifTextCache.has(pdbU)) {
+      const resp = await fetch(`https://files.rcsb.org/download/${pdbU}.cif`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      cifTextCache.set(pdbU, await resp.text());
+    }
+    currentCifText = cifTextCache.get(pdbU);
+    renderCurrent3D();
+  } catch (err) {
+    document.getElementById('modalTitle').textContent = `Could not fetch ${pdbU}.cif (${err.message})`;
+  }
+}
+
+function renderCurrent3D() {
+  const vEl = document.getElementById('viewer3d');
+  vEl.innerHTML = '';
+  if (!currentCifText || !window.$3Dmol || !currentCtx || !currentCtx._activeEx) return;
+  const ex = currentCtx._activeEx;
+  const showPocket = document.getElementById('chkPocket').checked;
+  const showLabels = document.getElementById('chkLabels').checked;
+
+  const viewer = $3Dmol.createViewer(vEl, { backgroundColor: '#0b1220' });
+  const model = viewer.addModel(currentCifText, 'cif');
+  viewer.setStyle({}, {}); // hide all initially
+
+  const allAtoms = model.selectedAtoms({}).filter(a => a.elem !== 'H');
+
+  // 1. Locate target residue atoms (exact chain + res_seq, with smart fallbacks)
+  let targetAtoms = [];
+  if (ex.chain_id && ex.res_seq) {
+    targetAtoms = allAtoms.filter(a => a.chain === ex.chain_id && a.resi === ex.res_seq && a.resn === currentCtx.residue);
+    if (!targetAtoms.length) {
+      targetAtoms = allAtoms.filter(a => a.resi === ex.res_seq && a.resn === currentCtx.residue);
+    }
+  }
+
+  // 2. Locate ligand instances matching ex.ligand_ccd & pick the copy closest to target residue
+  const ligCandidates = allAtoms.filter(a => a.resn === ex.ligand_ccd);
+  const ligGroups = new Map();
+  for (const a of ligCandidates) {
+    const gk = `${a.chain}|${a.resi}`;
+    if (!ligGroups.has(gk)) ligGroups.set(gk, []);
+    ligGroups.get(gk).push(a);
+  }
+
+  let ligAtoms = [];
+  if (ligGroups.size > 0) {
+    if (targetAtoms.length > 0) {
+      let bestDist = 1e9;
+      for (const grp of ligGroups.values()) {
+        for (const la of grp) {
+          for (const ta of targetAtoms) {
+            const d = dist3(la, ta);
+            if (d < bestDist) { bestDist = d; ligAtoms = grp; }
+          }
+        }
+      }
+    } else {
+      ligAtoms = Array.from(ligGroups.values())[0];
+      // Also find closest residue of type currentCtx.residue if pair exemplar lacked res_seq
+      const resGroups = new Map();
+      for (const a of allAtoms.filter(x => x.resn === currentCtx.residue)) {
+        const rk = `${a.chain}|${a.resi}`;
+        if (!resGroups.has(rk)) resGroups.set(rk, []);
+        resGroups.get(rk).push(a);
+      }
+      let bestR = 1e9;
+      for (const rgrp of resGroups.values()) {
+        for (const ra of rgrp) {
+          for (const la of ligAtoms) {
+            const d = dist3(ra, la);
+            if (d < bestR) { bestR = d; targetAtoms = rgrp; }
+          }
+        }
+      }
+    }
+  }
+
+  const targetChain = targetAtoms.length ? targetAtoms[0].chain : ex.chain_id;
+  const targetResi = targetAtoms.length ? targetAtoms[0].resi : ex.res_seq;
+  document.getElementById('modalTitle').textContent =
+    `${ex.pdb_id} (${ex.resolution ? Number(ex.resolution).toFixed(2) : '?'} A) — ${currentCtx.residue} ${targetResi} (Chain ${targetChain}) ↔ Ligand ${ex.ligand_ccd}`;
+  document.getElementById('modalSubtitle').textContent = `${currentCtx.part} · ${currentCtx.itype}`;
+
+  // 3. Surrounding 5.5 A pocket residues
+  const targetSerials = new Set(targetAtoms.map(a => a.serial));
+  const ligSerials = new Set(ligAtoms.map(a => a.serial));
+  const pocketResKeys = new Set();
+  if (ligAtoms.length) {
+    for (const a of allAtoms) {
+      if (a.hetflag || targetSerials.has(a.serial) || ligSerials.has(a.serial)) continue;
+      for (const la of ligAtoms) {
+        if (dist3(a, la) <= 5.5) {
+          pocketResKeys.add(`${a.chain}|${a.resi}`);
+          break;
+        }
+      }
+    }
+  }
+  if (showPocket && pocketResKeys.size > 0) {
+    const pocketSerials = allAtoms
+      .filter(a => pocketResKeys.has(`${a.chain}|${a.resi}`))
+      .map(a => a.serial);
+    viewer.setStyle({ serial: pocketSerials }, {
+      stick: { radius: 0.08, colorscheme: 'grayCarbon', opacity: 0.45 },
+      line: { color: '#475569', opacity: 0.5 }
+    });
+  }
+
+  // 4. Target Amino Acid (bold cyan sticks) & Crystal Ligand (bold emerald sticks)
+  if (targetAtoms.length) {
+    viewer.setStyle({ serial: Array.from(targetSerials) }, {
+      stick: { radius: 0.22, colorscheme: 'cyanCarbon' },
+      sphere: { scale: 0.22, colorscheme: 'cyanCarbon' }
+    });
+  }
+  if (ligAtoms.length) {
+    viewer.setStyle({ serial: Array.from(ligSerials) }, {
+      stick: { radius: 0.23, colorscheme: 'greenCarbon' },
+      sphere: { scale: 0.23, colorscheme: 'greenCarbon' }
+    });
+  }
+
+  // 5. Compute real 3D dashed interaction vectors between residue role atoms & ligand atoms
+  const roles = AA_ROLES[currentCtx.residue] || {};
+  const itype = currentCtx.itype;
+  let roleNames = [];
+  if (currentCtx.part === 'backbone_N') roleNames = ['N'];
+  else if (currentCtx.part === 'backbone_O') roleNames = ['O'];
+  else if (itype === 'SaltBridge_Pos') roleNames = roles.neg || [];
+  else if (itype === 'SaltBridge_Neg') roleNames = roles.pos || [];
+  else if (itype === 'HBD' || itype === 'HalogenBond') roleNames = roles.hba || [];
+  else if (itype === 'HBA') roleNames = roles.hbd || [];
+  else if (itype === 'SulfurPi') roleNames = roles.sulfur || [];
+  else if (itype.includes('Pi')) roleNames = roles.ring || roles.pos || [];
+  else roleNames = roles.hyd || [];
+
+  let rAnchors = targetAtoms.filter(a => roleNames.includes(a.atom));
+  if (!rAnchors.length) rAnchors = targetAtoms;
+
+  // For aromatic ring-centroid interactions on the residue side, add ring centroid anchor
+  if (currentCtx.part === 'sidechain' && (itype.startsWith('PiStacking') || itype === 'CationPi_LigCation') && roles.ring) {
+    const ringPts = targetAtoms.filter(a => roles.ring.includes(a.atom));
+    if (ringPts.length >= 5) {
+      const cx = ringPts.reduce((s,a)=>s+a.x,0)/ringPts.length;
+      const cy = ringPts.reduce((s,a)=>s+a.y,0)/ringPts.length;
+      const cz = ringPts.reduce((s,a)=>s+a.z,0)/ringPts.length;
+      rAnchors = [{ atom: 'Ring', x: cx, y: cy, z: cz }];
+    }
+  }
+
+  let lAnchors = ligAtoms.filter(a => {
+    if (itype === 'HalogenBond') return ['CL','BR','I','Cl','Br'].includes(a.elem);
+    if (itype.includes('SaltBridge') || itype === 'HBD' || itype === 'HBA' || itype === 'CationPi_LigCation') {
+      return ['N','O','S','F','P'].includes(a.elem.toUpperCase());
+    }
+    return true;
+  });
+  if (!lAnchors.length) lAnchors = ligAtoms;
+
+  const pairs = [];
+  const cutoff = itype.includes('Pi') ? 5.8 : (itype.includes('SaltBridge') ? 4.6 : 4.2);
+  for (const ra of rAnchors) {
+    for (const la of lAnchors) {
+      const d = dist3(ra, la);
+      if (d <= cutoff) pairs.push({ d, ra, la });
+    }
+  }
+  pairs.sort((a, b) => a.d - b.d);
+  const maxLines = (itype.includes('SaltBridge') || itype === 'HBD' || itype === 'HBA') ? 2 : 1;
+  const chosen = [];
+  const usedR = new Set();
+  for (const p of pairs) {
+    if (chosen.length >= maxLines) break;
+    if (chosen.length > 0 && usedR.has(p.ra.atom) && p.d > pairs[0].d + 0.4) continue;
+    usedR.add(p.ra.atom);
+    chosen.push(p);
+  }
+
+  const color = ITYPE_COLOR[itype] || '#facc15';
+  for (const c of chosen) {
+    viewer.addCylinder({
+      start: { x: c.ra.x, y: c.ra.y, z: c.ra.z },
+      end: { x: c.la.x, y: c.la.y, z: c.la.z },
+      radius: 0.06, fromCap: 1, toCap: 1,
+      dashed: true, dashLength: 0.22, gapLength: 0.16, color
+    });
+    if (showLabels) {
+      viewer.addLabel(`${c.ra.atom}···${c.la.atom} ${c.d.toFixed(2)} A`, {
+        position: { x: (c.ra.x+c.la.x)/2, y: (c.ra.y+c.la.y)/2, z: (c.ra.z+c.la.z)/2 },
+        fontSize: 11, fontColor: color, backgroundColor: '#0f172a', backgroundOpacity: 0.85
+      });
+    }
+  }
+
+  if (showLabels && targetAtoms.length) {
+    const ta0 = chosen.length ? chosen[0].ra : targetAtoms[0];
+    viewer.addLabel(`${currentCtx.residue} ${targetResi} (${targetChain})`, {
+      position: { x: ta0.x, y: ta0.y + 0.9, z: ta0.z },
+      fontSize: 12, fontColor: '#7dd3fc', backgroundColor: '#0f172a',
+      backgroundOpacity: 0.78, borderColor: '#38bdf8', borderThickness: 1
+    });
+  }
+
+  viewer.resize();
+  const focusSerials = [...Array.from(targetSerials), ...Array.from(ligSerials)];
+  if (focusSerials.length) {
+    viewer.zoomTo({ serial: focusSerials });
+    viewer.zoom(0.82);
+  } else {
+    viewer.zoomTo();
+  }
+  viewer.render();
+
+  const cSummary = chosen.map(c => `${c.ra.atom}···${c.la.atom} (${c.d.toFixed(2)} A)`).join(' | ');
+  document.getElementById('modalMeta').textContent =
+    `Pocket context: ${pocketResKeys.size} surrounding residues | Contacts: ${cSummary || (ex.distance ? ex.distance + ' A' : 'N/A')} | Fragment: ${currentCtx.attachment_smiles}`;
+}
+
+function closeModal() { document.getElementById('modalBg').style.display = 'none'; }
+init();
+</script>
+</body>
+</html>
+"""
+
+
+def export_static_pages(
+    db_path: str | Path,
+    out_dir: str | Path = Path("docs"),
+    top_per_bucket: int = 50,
+    min_clusters_default: int = 2,
+) -> dict[str, Any]:
+    """Export SQLite database into a compact sharded static website in `out_dir`."""
+    eng = ResFragQueryEngine(db_path)
+    out = Path(out_dir)
+    aa_dir = out / "data" / "aa"
+    pair_dir = out / "data" / "pairs"
+    aa_dir.mkdir(parents=True, exist_ok=True)
+    pair_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Overview metadata
+    overview = eng.get_overview()
+    (out / "data" / "overview.json").write_text(
+        json.dumps(overview, separators=(",", ":")), encoding="utf-8"
+    )
+
+    # 2. Per-amino-acid sharded JSONs (top_per_bucket per part x level x interaction_type!)
+    parts = ("sidechain", "backbone_N", "backbone_O")
+    levels = ("building_block", "motif", "ring_core")
+    itypes = (
+        "SaltBridge_Pos", "SaltBridge_Neg", "HBD", "HBA",
+        "PiStacking_Parallel", "PiStacking_TShaped",
+        "CationPi_LigCation", "CationPi_ResCation",
+        "HalogenBond", "SulfurPi", "Hydrophobic",
+    )
+    total_aa_rows = 0
+
+    for aa in STANDARD_20_AAS:
+        aa_rows: list[dict[str, Any]] = []
+        for part in parts:
+            for level in levels:
+                for itype in itypes:
+                    rows = eng.lookup_residue_fragments(
+                        residue=aa,
+                        part=part,
+                        interaction_types=[itype],
+                        frag_level=level,
+                        sort_by="balanced",
+                        exclude_cofactors=True,
+                        exclude_pains=True,
+                        min_nr_clusters=min_clusters_default,
+                        top_k=top_per_bucket,
+                        include_exemplars=3,
+                    )
+                    for r in rows:
+                        aa_rows.append({
+                            "part": r["part"],
+                            "interaction_type": r["interaction_type"],
+                            "frag_level": r["frag_level"],
+                            "frag_id": r["frag_id"],
+                            "smiles": r["smiles"],
+                            "attachment_smiles": r["attachment_smiles"],
+                            "contact_atom_idxs": r["contact_atom_idxs"],
+                            "nr_count": r["nr_count"],
+                            "enrichment_ratio": round(float(r["enrichment_ratio"]), 2),
+                            "pmi_score": round(float(r["pmi_score"]), 2),
+                            "balanced_score": round(float(r["balanced_score"]), 3),
+                            "mw": round(float(r["mw"]), 1),
+                            "clogp": round(float(r["clogp"]), 2),
+                            "tpsa": round(float(r["tpsa"]), 1),
+                            "sa_score": round(float(r["sa_score"]), 2),
+                            "exemplars": [
+                                {
+                                    "pdb_id": ex["pdb_id"],
+                                    "chain_id": ex["chain_id"],
+                                    "res_seq": ex["res_seq"],
+                                    "ligand_ccd": ex["ligand_ccd"],
+                                    "resolution": round(float(ex["resolution"]), 2) if ex.get("resolution") is not None else None,
+                                    "distance": round(float(ex["distance"]), 2) if ex.get("distance") is not None else None,
+                                }
+                                for ex in r.get("exemplars", [])
+                            ],
+                        })
+        total_aa_rows += len(aa_rows)
+        (aa_dir / f"{aa}.json").write_text(
+            json.dumps(aa_rows, separators=(",", ":")), encoding="utf-8"
+        )
+
+    # 3. Sharded dual-residue bridging JSONs per first amino acid
+    total_pair_rows = 0
+    for r1 in STANDARD_20_AAS:
+        p_rows: list[dict[str, Any]] = []
+        for r2 in STANDARD_20_AAS:
+            hits = eng.lookup_residue_pair_fragments(
+                res1=r1,
+                res2=r2,
+                min_nr_clusters=min_clusters_default,
+                top_k=25,
+            )
+            for h in hits:
+                p_rows.append({
+                    "res1": h["res1"],
+                    "part1": h["part1"],
+                    "itype1": h["itype1"],
+                    "res2": h["res2"],
+                    "part2": h["part2"],
+                    "itype2": h["itype2"],
+                    "frag_id": h["frag_id"],
+                    "smiles": h["smiles"],
+                    "attachment_smiles": h["attachment_smiles"],
+                    "nr_count": h["nr_count"],
+                    "median_resolution": round(float(h["median_resolution"]), 2) if h.get("median_resolution") is not None else None,
+                    "exemplar_pdb": h["exemplar_pdb"],
+                    "exemplar_ccd": h["exemplar_ccd"],
+                    "mw": round(float(h["mw"]), 1),
+                    "clogp": round(float(h["clogp"]), 2),
+                    "tpsa": round(float(h["tpsa"]), 1),
+                })
+        # Deduplicate symmetric pairs inside r1 shard
+        seen_keys: set[tuple] = set()
+        dedup_p: list[dict[str, Any]] = []
+        for item in sorted(p_rows, key=lambda x: x["nr_count"], reverse=True):
+            k = (item["res1"], item["part1"], item["itype1"], item["res2"], item["part2"], item["itype2"], item["frag_id"])
+            if k not in seen_keys:
+                seen_keys.add(k)
+                dedup_p.append(item)
+        total_pair_rows += len(dedup_p)
+        (pair_dir / f"{r1}.json").write_text(
+            json.dumps(dedup_p, separators=(",", ":")), encoding="utf-8"
+        )
+
+    # 4. Write SPA index.html and .nojekyll
+    (out / "index.html").write_text(_STATIC_INDEX_HTML, encoding="utf-8")
+    (out / ".nojekyll").write_text("", encoding="utf-8")
+
+    total_bytes = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+    logger.info(
+        "Exported static GitHub Pages bundle to %s (%d AA rows, %d pair rows, %.2f MB total)",
+        out, total_aa_rows, total_pair_rows, total_bytes / 1e6,
+    )
+    return {
+        "out_dir": str(out),
+        "aa_rows": total_aa_rows,
+        "pair_rows": total_pair_rows,
+        "total_mb": round(total_bytes / 1e6, 2),
+    }

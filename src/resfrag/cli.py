@@ -433,6 +433,32 @@ def pair(
     console.print(tbl)
 
 
+@app.command("export-pages")
+def export_pages(
+    db: Optional[Path] = typer.Option(None, "--db"),
+    out_dir: Path = typer.Option(Path("docs"), "--out-dir", "-o"),
+    top_per_bucket: int = typer.Option(120, "--top-per-bucket"),
+    min_clusters: int = typer.Option(2, "--min-clusters"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Export database into a serverless static GitHub Pages website (docs/)."""
+    _setup_logging(verbose)
+    from resfrag.web.static_export import export_static_pages
+
+    resolved_db = db or _default_db()
+    summary = export_static_pages(
+        db_path=resolved_db,
+        out_dir=out_dir,
+        top_per_bucket=top_per_bucket,
+        min_clusters_default=min_clusters,
+    )
+    console.print(
+        f"[bold green]Exported static GitHub Pages site[/bold green] -> {summary['out_dir']}\n"
+        f"  Single-AA entries: {summary['aa_rows']:,} | Pair bridges: {summary['pair_rows']:,} | "
+        f"Total size: {summary['total_mb']:.2f} MB"
+    )
+
+
 @app.command()
 def serve(
     db: Optional[Path] = typer.Option(None, "--db"),

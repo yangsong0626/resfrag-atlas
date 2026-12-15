@@ -2,6 +2,8 @@
 
 **RCSB PDB Residue-Fragment Interaction Dictionary & AI Agent Molecular Design Engine**
 
+**Live Interactive Web Dictionary (GitHub Pages):** https://yangsong0626.github.io/resfrag-atlas/
+
 ResFrag Atlas mines RCSB PDB protein–ligand crystal structures to build an amino-acid-indexed,
 statistically enriched dictionary of experimentally validated ligand fragments—complete with
 `[*]` exit vectors, medicinal chemistry filters, and real PDB 3D interaction templates.
