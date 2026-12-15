@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "resfrag-atlas": {
+      "command": "/Users/songyang/.gemini/antigravity/scratch/resfrag-atlas/.venv/bin/resfrag-mcp",
+      "env": {
+        "RESFRAG_DB_PATH": "/Users/songyang/.gemini/antigravity/scratch/resfrag-atlas/data/full/resfrag_full.sqlite"
+      }
+    }
+  }
+}

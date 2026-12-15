@@ -30,11 +30,26 @@ mcp = _MCPServer(
 _ENGINE: Optional[ResFragQueryEngine] = None
 
 
+def _default_db_path() -> Path:
+    env_p = os.environ.get("RESFRAG_DB_PATH")
+    if env_p:
+        return Path(env_p)
+    repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        Path("data/full/resfrag_full.sqlite"),
+        repo_root / "data/full/resfrag_full.sqlite",
+        Path("data/pilot/resfrag_pilot.sqlite"),
+        repo_root / "data/pilot/resfrag_pilot.sqlite",
+    ):
+        if candidate.exists():
+            return candidate
+    return Path("data/full/resfrag_full.sqlite")
+
+
 def _get_engine() -> ResFragQueryEngine:
     global _ENGINE
     if _ENGINE is None:
-        db_path = os.environ.get("RESFRAG_DB_PATH", "data/pilot/resfrag_pilot.sqlite")
-        _ENGINE = ResFragQueryEngine(Path(db_path))
+        _ENGINE = ResFragQueryEngine(_default_db_path())
     return _ENGINE
 
 

@@ -35,6 +35,13 @@ app = typer.Typer(
 console = Console()
 
 
+def _default_db() -> Path:
+    for p in (Path("data/full/resfrag_full.sqlite"), Path("data/pilot/resfrag_pilot.sqlite")):
+        if p.exists():
+            return p
+    return Path("data/full/resfrag_full.sqlite")
+
+
 def _setup_logging(verbose: bool = False) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
@@ -221,18 +228,19 @@ def build_db(
 
 @app.command()
 def stats(
-    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to SQLite DB (defaults to data/full/resfrag_full.sqlite if present)"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Show database overview and per-amino-acid coverage."""
-    eng = ResFragQueryEngine(db)
+    resolved_db = db or _default_db()
+    eng = ResFragQueryEngine(resolved_db)
     info = eng.get_overview()
     if as_json:
         typer.echo(json.dumps(info, indent=2))
         return
 
     meta = info["metadata"]
-    console.print(f"[bold]ResFrag Atlas DB[/bold]: {db}")
+    console.print(f"[bold]ResFrag Atlas DB[/bold]: {resolved_db}")
     console.print(
         f"PDBs: {meta.get('unique_pdbs')} | 30% Clusters: {meta.get('unique_clusters')} | "
         f"Unique Fragments: {meta.get('unique_fragments')} | Stat Buckets: {meta.get('stat_buckets')}"
@@ -249,7 +257,7 @@ def stats(
 @app.command()
 def lookup(
     residue: str = typer.Argument(..., help="1- or 3-letter amino acid code (e.g., ASP, TYR, W)"),
-    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    db: Optional[Path] = typer.Option(None, "--db"),
     part: str = typer.Option("sidechain", "--part", help="sidechain | backbone_N | backbone_O"),
     interaction_type: Optional[list[str]] = typer.Option(None, "--type", "-t"),
     level: str = typer.Option("building_block", "--level", help="motif | building_block | ring_core"),
@@ -261,7 +269,7 @@ def lookup(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Lookup ranked PDB-validated fragments interacting with an amino acid."""
-    eng = ResFragQueryEngine(db)
+    eng = ResFragQueryEngine(db or _default_db())
     rows = eng.lookup_residue_fragments(
         residue=residue,
         part=part,
@@ -313,7 +321,7 @@ def lookup(
 def isostere(
     smiles: str = typer.Argument(..., help="Query fragment SMILES to replace"),
     residue: str = typer.Option(..., "--residue", "-r"),
-    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    db: Optional[Path] = typer.Option(None, "--db"),
     part: str = typer.Option("sidechain", "--part"),
     interaction_type: Optional[str] = typer.Option(None, "--type", "-t"),
     max_tanimoto: float = typer.Option(0.5, "--max-tanimoto"),
@@ -321,7 +329,7 @@ def isostere(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Find PDB-validated bioisosteric replacements for a fragment at a target residue."""
-    eng = ResFragQueryEngine(db)
+    eng = ResFragQueryEngine(db or _default_db())
     res = eng.find_interaction_bioisosteres(
         query_smiles=smiles,
         residue=residue,
@@ -358,12 +366,12 @@ def isostere(
 @app.command()
 def explain(
     smiles: str = typer.Argument(..., help="Fragment SMILES to profile across all 20 amino acids"),
-    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    db: Optional[Path] = typer.Option(None, "--db"),
     top: int = typer.Option(15, "--top", "-k"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Reverse lookup: reveal which amino acids prefer a fragment across PDB."""
-    eng = ResFragQueryEngine(db)
+    eng = ResFragQueryEngine(db or _default_db())
     res = eng.explain_fragment_preference(smiles=smiles, top_k=top)
     if as_json:
         typer.echo(json.dumps(res, indent=2))
@@ -394,7 +402,7 @@ def explain(
 def pair(
     res1: str = typer.Argument(..., help="First amino acid (e.g. ASP)"),
     res2: str = typer.Argument(..., help="Second amino acid (e.g. TYR)"),
-    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    db: Optional[Path] = typer.Option(None, "--db"),
     part1: Optional[str] = typer.Option(None, "--part1"),
     part2: Optional[str] = typer.Option(None, "--part2"),
     min_clusters: int = typer.Option(1, "--min-clusters"),
@@ -402,7 +410,7 @@ def pair(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Lookup single building-block fragments bridging two residues simultaneously."""
-    eng = ResFragQueryEngine(db)
+    eng = ResFragQueryEngine(db or _default_db())
     rows = eng.lookup_residue_pair_fragments(
         res1=res1, res2=res2, part1=part1, part2=part2, min_nr_clusters=min_clusters, top_k=top
     )
@@ -427,7 +435,7 @@ def pair(
 
 @app.command()
 def serve(
-    db: Path = typer.Option(Path("data/pilot/resfrag_pilot.sqlite"), "--db"),
+    db: Optional[Path] = typer.Option(None, "--db"),
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8765, "--port"),
 ) -> None:
@@ -435,8 +443,9 @@ def serve(
     import uvicorn
     from resfrag.web.app import create_app
 
-    console.print(f"[bold green]Starting ResFrag Atlas Web Dictionary[/bold green] -> http://{host}:{port}")
-    uvicorn.run(create_app(db), host=host, port=port, log_level="info")
+    resolved_db = db or _default_db()
+    console.print(f"[bold green]Starting ResFrag Atlas Web Dictionary[/bold green] ({resolved_db}) -> http://{host}:{port}")
+    uvicorn.run(create_app(resolved_db), host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

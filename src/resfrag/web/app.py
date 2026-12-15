@@ -240,6 +240,10 @@ let aaCounts = {};
 async function init() {
   const ov = await (await fetch('/api/overview')).json();
   const m = ov.metadata || {};
+  if (Number(m.unique_pdbs || 0) >= 10000) {
+    document.getElementById('minCl').value = '5';
+    document.getElementById('pairMinCl').value = '3';
+  }
   document.getElementById('dbMeta').textContent =
     `PDBs: ${m.unique_pdbs||0} | 30% Clusters: ${m.unique_clusters||0} | Fragments: ${m.unique_fragments||0} | Dual-Residue Bridges: ${m.pair_buckets||0}`;
   for (const r of (ov.amino_acids||[])) aaCounts[r.residue] = r.druglike_cluster_hits;

@@ -4,7 +4,21 @@
 
 ResFrag Atlas mines RCSB PDB protein–ligand crystal structures to build an amino-acid-indexed,
 statistically enriched dictionary of experimentally validated ligand fragments—complete with
-`[*]` exit vectors, medicinal chemistry filters, and residue-local-frame 3D interaction templates.
+`[*]` exit vectors, medicinal chemistry filters, and real PDB 3D interaction templates.
+
+## Production Full-RCSB Atlas Scale (`resfrag_full.sqlite`)
+
+| Metric | Full-RCSB Production Build |
+| :--- | ---: |
+| Qualifying RCSB PDB Entries Scanned ($\le 3.0\text{ \AA}$) | **126,119** |
+| QC-Passed Non-Covalent Complexes | **82,768** |
+| Non-Redundant 30% Sequence Clusters | **10,033** |
+| Raw Residue–Fragment Interaction Rows | **2,889,234** |
+| Unique Sanitized Fragments (3 Levels) | **38,632** |
+| Residue–Interaction Statistical Buckets | **189,236** |
+| Dual-Residue Bridging Pairs | **351,029** |
+| 3D Crystal Structure Exemplars | **311,414** |
+| SQLite Database Size (Uncompressed / Gzipped) | **404 MB / 101 MB** |
 
 ## Key Features
 
