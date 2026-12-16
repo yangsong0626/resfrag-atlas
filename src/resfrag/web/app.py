@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from resfrag.pocket.analyzer import analyze_and_seed_pocket
+from resfrag.pocket.analyzer import analyze_and_seed_pocket, is_medchem_clean
 from resfrag.query.engine import ResFragQueryEngine
 from resfrag.web.complex3d import build_real_pdb_3d_scene
 
@@ -137,6 +137,7 @@ _INDEX_HTML = """<!doctype html>
     <button class="tab active" id="tabSingle" onclick="switchTab('single')">20-AA Dictionary</button>
     <button class="tab" id="tabPair" onclick="switchTab('pair')">Dual-Residue Bridges</button>
     <button class="tab" id="tabPocket" onclick="switchTab('pocket')">Pocket 3D Seeder</button>
+    <button class="tab" id="tabSmiles" onclick="switchTab('smiles')">SMILES Profiler</button>
   </div>
 </header>
 
@@ -187,6 +188,11 @@ _INDEX_HTML = """<!doctype html>
       <label>Max MW
         <input id="maxMw" type="number" value="300" min="50" max="900" style="width:82px" onchange="loadLookup()" />
       </label>
+      <label style="flex-direction:row;align-items:center;gap:6px;margin-top:14px;color:var(--text);">
+        <input type="checkbox" id="chkCleanSingle" onchange="loadLookup()" /> Oral MedChem Clean
+      </label>
+      <button class="btn-sm" style="margin-top:14px" onclick="exportSingleCsv()">Export CSV</button>
+      <button class="btn-sm" style="margin-top:14px" onclick="exportSingleSdf()">Export .SDF</button>
     </div>
     <div class="legend"><span class="dot-coral"></span>Interacting atoms highlighted &nbsp;|&nbsp; <span class="dot-teal"></span><code>[*]</code> Synthetic exit vectors</div>
     <div class="cards" id="cardsSingle"></div>
@@ -251,6 +257,38 @@ _INDEX_HTML = """<!doctype html>
       <div class="seed-list" id="pkSeedList"></div>
     </div>
   </section>
+
+  <section id="viewSmiles" class="hidden">
+    <div class="controls">
+      <label>Fragment SMILES
+        <input id="smQuery" type="text" value="O=C([O-])c1ccccc1" placeholder="Enter SMILES..." style="width:260px" />
+      </label>
+      <label>Target Residue (for Bioisosteres)
+        <select id="smRes"></select>
+      </label>
+      <label>Max Tanimoto
+        <input id="smTan" type="number" value="0.45" min="0.05" max="0.95" step="0.05" style="width:76px" />
+      </label>
+      <button class="tab active" style="margin-top:12px" onclick="runSmilesProfile()">Profile & Find Bioisosteres</button>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;font-size:12px;color:var(--muted);align-items:center;">
+      <span>Examples:</span>
+      <button class="btn-sm" onclick="presetSmiles('O=C([O-])c1ccccc1','ARG')">Benzoate @ ARG</button>
+      <button class="btn-sm" onclick="presetSmiles('c1ccccc1','PHE')">Phenyl @ PHE</button>
+      <button class="btn-sm" onclick="presetSmiles('c1ccncc1','HIS')">Pyridine @ HIS</button>
+      <button class="btn-sm" onclick="presetSmiles('NC(=[NH2+])N','ASP')">Guanidinium @ ASP</button>
+    </div>
+    <div class="pocket-layout">
+      <div style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;">
+        <strong style="color:var(--accent)">20-Amino-Acid Preference Profile (across 82,768 PDBs)</strong>
+        <div id="smExplainBox" style="margin-top:10px;font-size:12px;">Click "Profile & Find Bioisosteres" to analyze.</div>
+      </div>
+      <div>
+        <div style="font-size:13px;font-weight:600;color:var(--teal);margin-bottom:8px;">PDB-Validated Bioisosteric Replacements</div>
+        <div class="cards" id="smIsoCards"></div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <div class="modal-bg" id="modalBg" onclick="if(event.target===this) closeModal()">
@@ -313,6 +351,7 @@ async function init() {
   const grid = document.getElementById('aaGrid');
   const p1 = document.getElementById('pairR1');
   const p2 = document.getElementById('pairR2');
+  const smR = document.getElementById('smRes');
   AAS.forEach(([code, cat]) => {
     const b = document.createElement('button');
     b.className = `aa-btn cat-${cat}` + (code===selectedAA?' active':'');
@@ -322,6 +361,7 @@ async function init() {
     grid.appendChild(b);
     p1.add(new Option(code, code, code==='ARG', code==='ARG'));
     p2.add(new Option(code, code, code==='TYR', code==='TYR'));
+    smR.add(new Option(code, code, code==='ARG', code==='ARG'));
   });
   loadLookup();
 }
@@ -330,10 +370,104 @@ function switchTab(t) {
   document.getElementById('viewSingle').classList.toggle('hidden', t!=='single');
   document.getElementById('viewPair').classList.toggle('hidden', t!=='pair');
   document.getElementById('viewPocket').classList.toggle('hidden', t!=='pocket');
+  document.getElementById('viewSmiles').classList.toggle('hidden', t!=='smiles');
   document.getElementById('tabSingle').classList.toggle('active', t==='single');
   document.getElementById('tabPair').classList.toggle('active', t==='pair');
   document.getElementById('tabPocket').classList.toggle('active', t==='pocket');
+  document.getElementById('tabSmiles').classList.toggle('active', t==='smiles');
   if (t==='pair') loadPair();
+}
+
+function exportSingleCsv() {
+  if (!lastSingleRows.length) return;
+  const cols = ['residue','part','interaction_type','frag_level','attachment_smiles','smiles','nr_count','pmi_score','enrichment_ratio','mw','clogp','tpsa','sa_score'];
+  const lines = [cols.join(',')];
+  for (const r of lastSingleRows) {
+    lines.push(cols.map(c => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(','));
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  a.download = `resfrag_${selectedAA}_fragments.csv`;
+  a.click();
+}
+
+function exportSingleSdf() {
+  const qs = new URLSearchParams({
+    residue: selectedAA,
+    part: document.getElementById('partSel').value,
+    itype: document.getElementById('itypeSel').value,
+    level: document.getElementById('levelSel').value,
+    sort: document.getElementById('sortSel').value,
+    min_clusters: document.getElementById('minCl').value,
+    mw_max: document.getElementById('maxMw').value,
+    medchem_clean: document.getElementById('chkCleanSingle').checked ? '1' : '0',
+    top: 50
+  });
+  window.location.href = '/api/export-sdf?' + qs;
+}
+
+function presetSmiles(sm, res) {
+  document.getElementById('smQuery').value = sm;
+  document.getElementById('smRes').value = res;
+  runSmilesProfile();
+}
+
+async function runSmilesProfile() {
+  const sm = document.getElementById('smQuery').value.trim();
+  const res = document.getElementById('smRes').value;
+  const tan = document.getElementById('smTan').value || '0.45';
+  const exBox = document.getElementById('smExplainBox');
+  const isoBox = document.getElementById('smIsoCards');
+  exBox.textContent = 'Querying 82,768-PDB atlas...';
+  isoBox.innerHTML = '';
+
+  const [exResp, isoResp] = await Promise.all([
+    fetch('/api/explain?' + new URLSearchParams({ smiles: sm, top: 18 })),
+    fetch('/api/isostere?' + new URLSearchParams({ smiles: sm, residue: res, max_tanimoto: tan, top: 12 })),
+  ]);
+  const exData = await exResp.json();
+  const isoData = await isoResp.json();
+
+  if (!exResp.ok) {
+    exBox.textContent = `Error: ${exData.error || 'Invalid SMILES'}`;
+  } else if (!exData.preferred_residues.length) {
+    exBox.textContent = `No exact fragment match for ${exData.query_smiles} in dictionary. Try a core ring or functional motif.`;
+  } else {
+    exBox.innerHTML = `<div style="margin-bottom:8px;color:var(--teal);font-family:monospace;">Canonical: ${exData.query_smiles}</div>` +
+      `<table style="width:100%;border-collapse:collapse;font-size:12px;">` +
+      `<tr style="color:var(--muted);border-bottom:1px solid var(--border);text-align:left;"><th>Residue</th><th>Part</th><th>Interaction</th><th>Clusters</th><th>PMI</th><th>O/E</th></tr>` +
+      exData.preferred_residues.map(r =>
+        `<tr style="border-bottom:1px solid #1e293b;">` +
+        `<td style="padding:4px 0;font-weight:700;color:var(--accent)">${r.residue}</td>` +
+        `<td>${r.part}</td><td style="color:#f472b6">${r.interaction_type}</td>` +
+        `<td>${r.nr_count}</td><td>${r.pmi_score>=0?'+':''}${r.pmi_score.toFixed(2)}</td><td>${r.enrichment_ratio.toFixed(1)}x</td></tr>`
+      ).join('') + `</table>`;
+  }
+
+  if (isoResp.ok && isoData.replacements && isoData.replacements.length) {
+    lastSingleRows = isoData.replacements;
+    isoBox.innerHTML = isoData.replacements.map((r, idx) => `
+      <div class="card">
+        <div class="svg-wrap">
+          <span class="badge">${r.interaction_type} · Sim ${r.tanimoto_to_query.toFixed(2)}</span>
+          <img src="/api/svg?smiles=${encodeURIComponent(r.attachment_smiles)}" alt="${r.smiles}" />
+        </div>
+        <div class="body">
+          <div class="smiles">${r.attachment_smiles}</div>
+          <div class="metrics">
+            <span class="chip hi">${r.nr_count} cl</span>
+            <span class="chip">PMI ${r.pmi_score>=0?'+':''}${r.pmi_score.toFixed(2)}</span>
+            <span class="chip">TPSA ${Math.round(r.tpsa)}</span>
+            <span class="chip">cLogP ${r.clogp.toFixed(1)}</span>
+          </div>
+          <div class="card-actions">
+            <button class="btn-sm" onclick="openSingle3D(${idx})">3D Interaction</button>
+          </div>
+        </div>
+      </div>`).join('');
+  } else {
+    isoBox.innerHTML = '<div style="color:var(--muted)">No bioisostere replacements found for these filters.</div>';
+  }
 }
 
 let pocketResult = null;
@@ -484,6 +618,7 @@ async function loadLookup() {
     sort: document.getElementById('sortSel').value,
     min_clusters: document.getElementById('minCl').value,
     mw_max: document.getElementById('maxMw').value,
+    medchem_clean: document.getElementById('chkCleanSingle').checked ? '1' : '0',
     top: 30
   });
   const rows = await (await fetch('/api/lookup?' + qs)).json();
@@ -840,6 +975,7 @@ def create_app(
         min_cl = int(q.get("min_clusters", "1") or "1")
         mw_max_s = q.get("mw_max", "").strip()
         mw_max = float(mw_max_s) if mw_max_s else None
+        medchem_clean = q.get("medchem_clean", "0") in ("1", "true", "True")
         top_k = min(100, int(q.get("top", "24") or "24"))
         rows = eng.lookup_residue_fragments(
             residue=residue,
@@ -849,8 +985,10 @@ def create_app(
             sort_by=sort_by,
             min_nr_clusters=min_cl,
             mw_max=mw_max,
-            top_k=top_k,
+            top_k=top_k * 3 if medchem_clean else top_k,
         )
+        if medchem_clean:
+            rows = [r for r in rows if is_medchem_clean(r["smiles"])][:top_k]
         return JSONResponse(rows)
 
     async def api_pair(req: Request) -> JSONResponse:
@@ -953,6 +1091,79 @@ def create_app(
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 
+    async def api_explain(req: Request) -> JSONResponse:
+        sm = req.query_params.get("smiles", "").strip()
+        top_k = min(50, int(req.query_params.get("top", "15") or "15"))
+        try:
+            return JSONResponse(eng.explain_fragment_preference(smiles=sm, top_k=top_k))
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def api_isostere(req: Request) -> JSONResponse:
+        q = req.query_params
+        sm = q.get("smiles", "").strip()
+        res = q.get("residue", "ARG").strip()
+        max_tan = float(q.get("max_tanimoto", "0.45") or "0.45")
+        top_k = min(30, int(q.get("top", "12") or "12"))
+        try:
+            return JSONResponse(
+                eng.find_interaction_bioisosteres(
+                    query_smiles=sm, residue=res, max_tanimoto=max_tan, min_nr_clusters=2, top_k=top_k
+                )
+            )
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def api_export_sdf(req: Request) -> Response:
+        from rdkit.Chem import AllChem
+
+        q = req.query_params
+        residue = q.get("residue", "ASP")
+        part = q.get("part", "sidechain")
+        itype = q.get("itype", "").strip()
+        level = q.get("level", "building_block")
+        sort_by = q.get("sort", "balanced")
+        min_cl = int(q.get("min_clusters", "1") or "1")
+        mw_max_s = q.get("mw_max", "").strip()
+        mw_max = float(mw_max_s) if mw_max_s else None
+        medchem_clean = q.get("medchem_clean", "0") in ("1", "true", "True")
+        top_k = min(100, int(q.get("top", "50") or "50"))
+        rows = eng.lookup_residue_fragments(
+            residue=residue, part=part, interaction_types=[itype] if itype else None,
+            frag_level=level, sort_by=sort_by, min_nr_clusters=min_cl, mw_max=mw_max,
+            top_k=top_k * 3 if medchem_clean else top_k, include_exemplars=1,
+        )
+        if medchem_clean:
+            rows = [r for r in rows if is_medchem_clean(r["smiles"])][:top_k]
+
+        chunks: list[str] = []
+        for r in rows:
+            m = Chem.MolFromSmiles(r["attachment_smiles"]) or Chem.MolFromSmiles(r["smiles"])
+            if m is None:
+                continue
+            AllChem.Compute2DCoords(m)
+            m.SetProp("_Name", f"{r['residue']}_{r['frag_id'][:8]}")
+            try:
+                mb = Chem.MolToMolBlock(m, kekulize=False)
+            except Exception:
+                continue
+            ex = r["exemplars"][0] if r.get("exemplars") else {}
+            props = (
+                f"> <ATTACHMENT_SMILES>\n{r['attachment_smiles']}\n\n"
+                f"> <INTERACTION_TYPE>\n{r['interaction_type']}\n\n"
+                f"> <NR_CLUSTERS>\n{r['nr_count']}\n\n"
+                f"> <PMI_SCORE>\n{r['pmi_score']}\n\n"
+                f"> <MW>\n{r['mw']}\n\n"
+                f"> <CLOGP>\n{r['clogp']}\n\n"
+                f"> <EXEMPLAR>\n{ex.get('pdb_id','')}:{ex.get('ligand_ccd','')}\n\n$$$$\n"
+            )
+            chunks.append(mb.rstrip() + "\n" + props)
+        return Response(
+            content="".join(chunks),
+            media_type="chemical/x-mdl-sdfile",
+            headers={"Content-Disposition": f'attachment; filename="resfrag_{residue.upper()}.sdf"'},
+        )
+
     async def api_svg(req: Request) -> Response:
         smiles = req.query_params.get("smiles", "")
         contacts = req.query_params.get("contacts", "")
@@ -968,6 +1179,9 @@ def create_app(
             Route("/api/exemplars", api_exemplars),
             Route("/api/complex3d", api_complex3d),
             Route("/api/pocket-seed", api_pocket_seed, methods=["POST"]),
+            Route("/api/explain", api_explain),
+            Route("/api/isostere", api_isostere),
+            Route("/api/export-sdf", api_export_sdf),
             Route("/api/svg", api_svg),
         ]
     )

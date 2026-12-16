@@ -171,16 +171,17 @@ AMINO_ACID_CHEM: dict[str, ResidueChemistry] = {
 }
 
 STANDARD_20_AAS: tuple[str, ...] = tuple(sorted(AMINO_ACID_CHEM.keys()))
+CATALYTIC_METALS: tuple[str, ...] = ("ZN", "MG", "FE", "MN", "CU")
 CODE1_TO_CODE3: dict[str, str] = {v.code1: k for k, v in AMINO_ACID_CHEM.items()}
 
 
 def normalize_residue_name(name: str) -> str:
-    """Normalize 1-letter or 3-letter residue code to uppercase 3-letter code."""
+    """Normalize 1-letter/3-letter residue code or catalytic metal code to uppercase."""
     s = name.strip().upper()
-    if s in AMINO_ACID_CHEM:
+    if s in AMINO_ACID_CHEM or s in CATALYTIC_METALS:
         return s
     if s in CODE1_TO_CODE3:
         return CODE1_TO_CODE3[s]
     raise ValueError(
-        f"Unsupported amino acid '{name}'. Expected one of {STANDARD_20_AAS} or 1-letter code."
+        f"Unsupported residue/metal '{name}'. Expected one of {STANDARD_20_AAS + CATALYTIC_METALS} or 1-letter AA code."
     )

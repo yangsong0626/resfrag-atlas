@@ -30,6 +30,9 @@ class ETLConfig(BaseModel):
     min_occupancy: float = 0.8
     covalent_cutoff_angstrom: float = 2.1
     exclude_covalent: bool = True
+    record_covalent: bool = False
+    include_metals: bool = False
+    include_water_bridges: bool = False
     exclude_artifacts: bool = True
     keep_cofactors_tagged: bool = True
     max_exemplars_per_bucket: int = 5
@@ -42,6 +45,8 @@ class ETLConfig(BaseModel):
     halogen_angle_min: float = 120.0
     sulfur_pi_dist_max: float = 5.3
     hydrophobic_dist_max: float = 4.0
+    metal_coord_dist_max: float = 2.65
+    water_bridge_dist_max: float = 3.4
 
 
 class PathsConfig(BaseModel):

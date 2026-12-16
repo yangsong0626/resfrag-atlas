@@ -184,4 +184,59 @@ def test_pilot_db_queries_and_web_api() -> None:
         assert pk_data["placed_count"] >= 1
         assert "$$$$" in pk_data["sdf_text"]
 
+    # Verify SMILES Profiler, Bioisostere, and SDF Export endpoints
+    ex_resp = client.get("/api/explain?smiles=c1ccccc1&top=5")
+    assert ex_resp.status_code == 200
+    assert ex_resp.json()["query_smiles"] == "c1ccccc1"
+
+    iso_resp = client.get("/api/isostere?smiles=O%3DC(%5BO-%5D)c1ccccc1&residue=ARG&top=5")
+    assert iso_resp.status_code == 200
+    assert "replacements" in iso_resp.json()
+
+    sdf_resp = client.get("/api/export-sdf?residue=ASP&min_clusters=2&top=5")
+    assert sdf_resp.status_code == 200
+    assert "$$$$" in sdf_resp.text
+
+
+def test_v2_metal_water_and_covalent_detectors() -> None:
+    from resfrag.etl.structure_prep import MetalIon3D
+
+    # Build a sulfonamide ligand (carbonic anhydrase Zn binder) with 3D coordinates
+    mol = Chem.MolFromSmiles("NS(=O)(=O)c1ccccc1")
+    AllChem.EmbedMolecule(mol, randomSeed=11)
+    conf = mol.GetConformer()
+    n_idx = next(a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 7)
+    o_idx = next(a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 8)
+    c_idx = next(a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 6)
+    n_pt = np.array(list(conf.GetAtomPosition(n_idx)), dtype=np.float64)
+    o_pt = np.array(list(conf.GetAtomPosition(o_idx)), dtype=np.float64)
+    c_pt = np.array(list(conf.GetAtomPosition(c_idx)), dtype=np.float64)
+
+    # 1. Place ZN 2.05 A from sulfonamide N -> MetalCoord
+    zn = MetalIon3D(chain_id="A", metal_code="ZN", res_seq=301, coord=n_pt + np.array([2.05, 0.0, 0.0]))
+    # 2. Place ordered water 2.8 A from O and 2.8 A from a THR OG1 -> WaterBridged
+    water = o_pt + np.array([0.0, 2.8, 0.0])
+    thr = ProteinResidue3D(
+        chain_id="A", entity_id="1", res_name="THR", res_seq=199, icode="",
+        atoms={"OG1": water + np.array([0.0, 2.8, 0.0]), "CB": water + np.array([1.2, 3.8, 0.0]), "CG2": water + np.array([-1.2, 3.8, 0.0])},
+    )
+    # 3. Place CYS SG 1.82 A from ligand carbon -> Covalent
+    cys = ProteinResidue3D(
+        chain_id="A", entity_id="1", res_name="CYS", res_seq=145, icode="",
+        atoms={"SG": c_pt + np.array([0.0, 0.0, 1.82]), "CB": c_pt + np.array([0.0, 1.2, 3.0]), "CA": c_pt + np.array([1.2, 1.2, 3.8])},
+    )
+
+    cpx = PreparedComplex(
+        pdb_id="V2T1", resolution=1.4, chain_id="A", ligand_ccd="SLF", ligand_res_seq=400,
+        is_cofactor=False, ligand_mol=mol, ligand_smiles=Chem.MolToSmiles(mol),
+        nearby_residues=[thr, cys], nearby_metals=[zn], nearby_waters=[water], is_covalent=True,
+    )
+    cfg = ETLConfig(include_metals=True, include_water_bridges=True, record_covalent=True)
+    inters = detect_interactions(cpx, cfg)
+    itypes = {(i.residue, i.interaction_type) for i in inters}
+    assert ("ZN", "MetalCoord") in itypes
+    assert ("THR", "WaterBridged") in itypes
+    assert ("CYS", "Covalent") in itypes
+
+
 

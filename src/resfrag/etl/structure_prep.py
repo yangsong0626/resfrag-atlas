@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -12,7 +12,7 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 
 from resfrag.config import ETLConfig, FetchConfig
-from resfrag.data.amino_acids import AMINO_ACID_CHEM
+from resfrag.data.amino_acids import AMINO_ACID_CHEM, CATALYTIC_METALS
 from resfrag.data.artifacts import is_artifact_ccd, is_cofactor_ccd
 from resfrag.fetch.ccd_cache import CCDCache
 
@@ -105,6 +105,14 @@ class ProteinResidue3D:
 
 
 @dataclass
+class MetalIon3D:
+    chain_id: str
+    metal_code: str
+    res_seq: int
+    coord: np.ndarray  # (3,)
+
+
+@dataclass
 class PreparedComplex:
     pdb_id: str
     resolution: Optional[float]
@@ -115,6 +123,9 @@ class PreparedComplex:
     ligand_mol: Chem.Mol  # RDKit Mol with exact 3D conformer & pH 7.4 formal charges
     ligand_smiles: str
     nearby_residues: list[ProteinResidue3D]
+    nearby_metals: list[MetalIon3D] = field(default_factory=list)
+    nearby_waters: list[np.ndarray] = field(default_factory=list)
+    is_covalent: bool = False
 
 
 def _residue_heavy_atoms(res: gemmi.Residue) -> dict[str, tuple[np.ndarray, float]]:
@@ -276,7 +287,33 @@ def extract_complexes_from_mmcif(
 
     prot_centroids_arr = np.stack(prot_centroids, axis=0)  # (N_res, 3)
 
-    # Deduplicate identical ligand CCDs within the same PDB only if in identical pocket?
+    # Optionally collect catalytic metal ions and ordered crystallographic waters
+    all_metals: list[MetalIon3D] = []
+    all_waters: list[np.ndarray] = []
+    if etl_cfg.include_metals or etl_cfg.include_water_bridges:
+        for ch in model:
+            for res in ch:
+                if res.het_flag != "H":
+                    continue
+                rname = res.name.strip().upper()
+                if etl_cfg.include_metals and rname in CATALYTIC_METALS:
+                    for atom in res:
+                        if atom.altloc in ("", " ", "\x00", "A") and atom.occ >= etl_cfg.min_occupancy:
+                            all_metals.append(
+                                MetalIon3D(
+                                    chain_id=ch.name,
+                                    metal_code=rname,
+                                    res_seq=int(res.seqid.num),
+                                    coord=np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=np.float64),
+                                )
+                            )
+                            break
+                elif etl_cfg.include_water_bridges and rname in ("HOH", "WAT"):
+                    for atom in res:
+                        if not atom.is_hydrogen() and atom.altloc in ("", " ", "\x00", "A") and atom.occ >= etl_cfg.min_occupancy:
+                            all_waters.append(np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=np.float64))
+                            break
+
     # Keep all valid ligand instances, downstream cluster-level dedup removes redundancy cleanly!
     complexes: list[PreparedComplex] = []
     seen_lig_ccd_in_pdb: set[str] = set()
@@ -325,11 +362,23 @@ def extract_complexes_from_mmcif(
                 if min_d <= pocket_radius:
                     nearby.append(protein_residues[ridx])
 
-            if is_covalent and etl_cfg.exclude_covalent:
+            if is_covalent and etl_cfg.exclude_covalent and not etl_cfg.record_covalent:
                 continue
             if len(nearby) < 2:
                 # Ignore surface-floating ligands with fewer than 2 protein residues nearby
                 continue
+
+            nearby_metals: list[MetalIon3D] = []
+            if etl_cfg.include_metals and all_metals:
+                for m_ion in all_metals:
+                    if float(np.linalg.norm(lig_pts - m_ion.coord, axis=1).min()) <= etl_cfg.metal_coord_dist_max + 0.5:
+                        nearby_metals.append(m_ion)
+
+            nearby_waters: list[np.ndarray] = []
+            if etl_cfg.include_water_bridges and all_waters:
+                for wp in all_waters:
+                    if float(np.linalg.norm(lig_pts - wp, axis=1).min()) <= etl_cfg.water_bridge_dist_max + 0.2:
+                        nearby_waters.append(wp)
 
             ccd_mol = ccd_cache.get_mol(ccd_id, fetch_if_missing=False)
             if ccd_mol is None:
@@ -356,6 +405,9 @@ def extract_complexes_from_mmcif(
                     ligand_mol=lig_mol,
                     ligand_smiles=lig_smiles,
                     nearby_residues=nearby,
+                    nearby_metals=nearby_metals,
+                    nearby_waters=nearby_waters,
+                    is_covalent=is_covalent,
                 )
             )
 

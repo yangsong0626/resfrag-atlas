@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run unit tests
+        run: pytest -v
+      - name: Verify CLI & 8 MCP tools
+        run: |
+          resfrag --help
+          python -c "import resfrag.mcp_server as m; tools = list(m.mcp._tool_manager._tools.keys()); print(tools); assert len(tools) == 8"

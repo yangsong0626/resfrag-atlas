@@ -77,6 +77,7 @@ def query_rcsb_ligand_entries(
     cfg: FetchConfig,
     cluster_map: Optional[dict[str, int]] = None,
     diverse_per_cluster: bool = True,
+    since_date: Optional[str] = None,
 ) -> list[str]:
     """Query RCSB Search API v2 for protein-ligand PDB IDs meeting quality filters.
 
@@ -102,50 +103,62 @@ def query_rcsb_ligand_entries(
         else {"type": "group", "logical_operator": "or", "nodes": method_nodes}
     )
 
+    nodes: list[dict] = [
+        method_group,
+        {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+                "attribute": "rcsb_entry_info.resolution_combined",
+                "operator": "less_or_equal",
+                "value": cfg.max_resolution,
+            },
+        },
+        {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+                "attribute": "rcsb_entry_info.polymer_entity_count_protein",
+                "operator": "greater_or_equal",
+                "value": 1,
+            },
+        },
+        {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+                "attribute": "rcsb_entry_info.nonpolymer_entity_count",
+                "operator": "greater_or_equal",
+                "value": 1,
+            },
+        },
+        {
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+                # RCSB stores nonpolymer_molecular_weight_maximum in kDa
+                "attribute": "rcsb_entry_info.nonpolymer_molecular_weight_maximum",
+                "operator": "greater_or_equal",
+                "value": round(cfg.min_ligand_mw / 1000.0, 4),
+            },
+        },
+    ]
+    if since_date:
+        nodes.append({
+            "type": "terminal",
+            "service": "text",
+            "parameters": {
+                "attribute": "rcsb_accession_info.initial_release_date",
+                "operator": "greater_or_equal",
+                "value": since_date,
+            },
+        })
+
     query = {
         "query": {
             "type": "group",
             "logical_operator": "and",
-            "nodes": [
-                method_group,
-                {
-                    "type": "terminal",
-                    "service": "text",
-                    "parameters": {
-                        "attribute": "rcsb_entry_info.resolution_combined",
-                        "operator": "less_or_equal",
-                        "value": cfg.max_resolution,
-                    },
-                },
-                {
-                    "type": "terminal",
-                    "service": "text",
-                    "parameters": {
-                        "attribute": "rcsb_entry_info.polymer_entity_count_protein",
-                        "operator": "greater_or_equal",
-                        "value": 1,
-                    },
-                },
-                {
-                    "type": "terminal",
-                    "service": "text",
-                    "parameters": {
-                        "attribute": "rcsb_entry_info.nonpolymer_entity_count",
-                        "operator": "greater_or_equal",
-                        "value": 1,
-                    },
-                },
-                {
-                    "type": "terminal",
-                    "service": "text",
-                    "parameters": {
-                        # RCSB stores nonpolymer_molecular_weight_maximum in kDa
-                        "attribute": "rcsb_entry_info.nonpolymer_molecular_weight_maximum",
-                        "operator": "greater_or_equal",
-                        "value": round(cfg.min_ligand_mw / 1000.0, 4),
-                    },
-                },
-            ],
+            "nodes": nodes,
         },
         "request_options": {
             "return_all_hits": True,

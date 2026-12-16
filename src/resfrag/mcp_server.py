@@ -285,6 +285,53 @@ def analyze_pocket_3d(
     return json.dumps(compact, indent=2)
 
 
+@mcp.tool()
+def match_exit_vector(
+    core_exit_xyz: list[float],
+    anchor_residue: str,
+    pdb_id: Optional[str] = None,
+    structure_path: Optional[str] = None,
+    core_dir_xyz: Optional[list[float]] = None,
+    max_link_dist: float = 3.2,
+    min_nr_clusters: int = 3,
+    mw_max: float = 240.0,
+    medchem_clean: bool = True,
+    top_k: int = 12,
+    output_sdf_path: Optional[str] = None,
+) -> str:
+    """Structure-based Fragment Growing: find fragments at `anchor_residue` whose 3D [*] exit vector aligns with `core_exit_xyz`.
+
+    Args:
+        core_exit_xyz: [x, y, z] 3D coordinate of the growth attachment atom on the existing lead core.
+        anchor_residue: Target hotspot residue in 'CHAIN:RESSEQ' format (e.g. 'A:189').
+        pdb_id: Optional 4-letter RCSB PDB ID (auto-fetched & cached).
+        structure_path: Optional local .pdb/.cif path.
+        core_dir_xyz: Optional [dx, dy, dz] unit growth direction vector from the lead core.
+        max_link_dist: Maximum allowed distance (Å) between fragment [*] dummy atom and `core_exit_xyz`.
+    """
+    from resfrag.pocket.analyzer import match_exit_vector_3d
+
+    db_p = _default_db_path()
+    c_xyz = (float(core_exit_xyz[0]), float(core_exit_xyz[1]), float(core_exit_xyz[2]))
+    d_xyz = (float(core_dir_xyz[0]), float(core_dir_xyz[1]), float(core_dir_xyz[2])) if core_dir_xyz and len(core_dir_xyz) == 3 else None
+    result = match_exit_vector_3d(
+        db_path=db_p,
+        core_exit_xyz=c_xyz,
+        anchor_residue=anchor_residue,
+        structure_path=structure_path,
+        pdb_id=pdb_id,
+        core_dir_xyz=d_xyz,
+        max_link_dist=max_link_dist,
+        min_nr_clusters=min_nr_clusters,
+        mw_max=mw_max,
+        medchem_clean=medchem_clean,
+        top_k=top_k,
+        mmcif_cache_dir=db_p.parent / "mmcif",
+        output_sdf_path=output_sdf_path,
+    )
+    return json.dumps(result, indent=2)
+
+
 def main() -> None:
     mcp.run()
 

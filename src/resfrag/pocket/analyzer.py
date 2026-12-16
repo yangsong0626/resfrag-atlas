@@ -570,3 +570,226 @@ def analyze_and_seed_pocket(
         ],
         "sdf_text": combined_sdf,
     }
+
+
+def match_exit_vector_3d(
+    db_path: str | Path,
+    core_exit_xyz: tuple[float, float, float],
+    anchor_residue: str,  # e.g. "A:189"
+    structure_path: Optional[str | Path] = None,
+    pdb_id: Optional[str] = None,
+    core_dir_xyz: Optional[tuple[float, float, float]] = None,
+    min_link_dist: float = 0.0,
+    max_link_dist: float = 3.2,
+    clash_cutoff: float = 2.30,
+    min_nr_clusters: int = 3,
+    mw_max: float = 240.0,
+    medchem_clean: bool = True,
+    top_k: int = 15,
+    mmcif_cache_dir: Optional[Path] = None,
+    output_sdf_path: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Find clash-free 3D PDB-validated fragments at `anchor_residue` whose [*] exit vector aligns with `core_exit_xyz`.
+
+    Designed for structure-based Fragment Growing: given the 3D coordinate of a lead core's growth
+    atom (`core_exit_xyz`) and optional unit growth direction (`core_dir_xyz`), projects fragments
+    from ResFrag Atlas into the target residue's local frame and ranks them by geometric linkability
+    (distance between fragment [*] dummy atom and `core_exit_xyz`, plus vector alignment angle).
+    """
+    st, target_name = _load_structure(
+        structure_path=Path(structure_path) if structure_path else None,
+        pdb_id=pdb_id,
+        cache_dir=mmcif_cache_dir,
+    )
+    if len(st) == 0:
+        raise ValueError("Structure contains no models.")
+    model = st[0]
+
+    parts = anchor_residue.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"anchor_residue must be 'CHAIN:RESSEQ' (e.g. 'A:189'), got '{anchor_residue}'")
+    target_chain, target_seq = parts[0].strip(), int(parts[1].strip())
+
+    core_pt = np.array(core_exit_xyz, dtype=np.float64)
+    core_dir: Optional[np.ndarray] = None
+    if core_dir_xyz is not None:
+        v = np.array(core_dir_xyz, dtype=np.float64)
+        nv = np.linalg.norm(v)
+        if nv > 1e-6:
+            core_dir = v / nv
+
+    anchor_pr: Optional[ProteinResidue3D] = None
+    other_pts_list: list[np.ndarray] = []
+    for ch in model:
+        for res in ch:
+            rname = res.name.strip().upper()
+            if rname not in AMINO_ACID_CHEM:
+                continue
+            obs = _residue_heavy_atoms(res)
+            if "CA" not in obs:
+                continue
+            coords = {k: v[0] for k, v in obs.items()}
+            pts = np.stack(list(coords.values()), axis=0)
+            if ch.name == target_chain and int(res.seqid.num) == target_seq:
+                anchor_pr = ProteinResidue3D(
+                    chain_id=ch.name,
+                    entity_id=str(getattr(res, "entity_id", "")),
+                    res_name=rname,
+                    res_seq=int(res.seqid.num),
+                    icode=str(res.seqid.icode).strip(),
+                    atoms=coords,
+                )
+            elif float(np.linalg.norm(pts.mean(axis=0) - core_pt)) <= 16.0:
+                other_pts_list.append(pts)
+
+    if anchor_pr is None:
+        raise ValueError(f"Anchor residue {anchor_residue} not found in {target_name}.")
+
+    frames = _candidate_frames_for_residue(anchor_pr)
+    if not frames:
+        raise ValueError(f"Could not build 3D local frame for {anchor_residue}.")
+
+    anchor_pts = np.stack(list(anchor_pr.atoms.values()), axis=0)
+    other_prot_pts = np.concatenate(other_pts_list, axis=0) if other_pts_list else np.zeros((0, 3))
+
+    eng = ResFragQueryEngine(db_path)
+    candidates = eng.lookup_residue_fragments(
+        residue=anchor_pr.res_name,
+        part="sidechain",
+        frag_level="building_block",
+        sort_by="balanced",
+        exclude_cofactors=True,
+        exclude_pains=True,
+        mw_max=mw_max,
+        min_nr_clusters=min_nr_clusters,
+        has_exit_vector=True,
+        top_k=max(top_k * 6, 80),
+        include_exemplars=0,
+    )
+
+    matches: list[dict[str, Any]] = []
+    sdf_chunks: list[str] = []
+
+    for cand in candidates:
+        if medchem_clean and not is_medchem_clean(cand["smiles"]):
+            continue
+        exemplars = eng.get_3d_exemplars(
+            residue=anchor_pr.res_name,
+            frag_id=cand["frag_id"],
+            part="sidechain",
+            interaction_type=cand["interaction_type"],
+            top_k=3,
+        )
+        best_hit: Optional[dict[str, Any]] = None
+        for ex in exemplars:
+            mol_block = ex.get("canonical_3d_mol")
+            if not mol_block:
+                continue
+            mol = Chem.MolFromMolBlock(mol_block, sanitize=False, removeHs=False)
+            if mol is None or mol.GetNumConformers() == 0:
+                continue
+            conf = mol.GetConformer()
+            n_atoms = mol.GetNumAtoms()
+            local_coords = np.array(
+                [[conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z] for i in range(n_atoms)],
+                dtype=np.float64,
+            )
+            heavy_mask = np.array([mol.GetAtomWithIdx(i).GetAtomicNum() > 0 for i in range(n_atoms)], dtype=bool)
+            dummy_idxs = [i for i in range(n_atoms) if not heavy_mask[i]]
+            if not dummy_idxs or not heavy_mask.any():
+                continue
+
+            for origin, rot in frames:
+                world_coords = local_coords @ rot + origin
+                heavy_world = world_coords[heavy_mask]
+
+                anchor_d = float(np.linalg.norm(heavy_world[:, None, :] - anchor_pts[None, :, :], axis=-1).min())
+                if anchor_d < 2.10:
+                    continue
+                if len(other_prot_pts) > 0:
+                    wall_d = float(np.linalg.norm(heavy_world[:, None, :] - other_prot_pts[None, :, :], axis=-1).min())
+                    if wall_d < clash_cutoff:
+                        continue
+                else:
+                    wall_d = 9.9
+
+                # Check each [*] dummy exit vector against core_exit_xyz & core_dir
+                for d_idx in dummy_idxs:
+                    d_pt = world_coords[d_idx]
+                    link_dist = float(np.linalg.norm(d_pt - core_pt))
+                    if not (min_link_dist <= link_dist <= max_link_dist):
+                        continue
+
+                    align_angle: Optional[float] = None
+                    if core_dir is not None:
+                        nbrs = list(mol.GetAtomWithIdx(d_idx).GetNeighbors())
+                        if nbrs:
+                            attach_pt = world_coords[nbrs[0].GetIdx()]
+                            # Fragment exit vector points from fragment -> dummy; ideally opposes core_dir
+                            frag_vec = d_pt - attach_pt
+                            nf = np.linalg.norm(frag_vec)
+                            if nf > 1e-6:
+                                cos_a = float(np.clip(np.dot(frag_vec / nf, -core_dir), -1.0, 1.0))
+                                align_angle = round(float(np.degrees(np.arccos(cos_a))), 1)
+
+                    score = float(cand["balanced_score"]) - 0.8 * abs(link_dist - 1.5) - (
+                        0.02 * align_angle if align_angle is not None else 0.0
+                    )
+                    if best_hit is None or score > best_hit["_score"]:
+                        pmol = Chem.Mol(mol)
+                        pconf = Chem.Conformer(n_atoms)
+                        for i in range(n_atoms):
+                            pconf.SetAtomPosition(i, (float(world_coords[i, 0]), float(world_coords[i, 1]), float(world_coords[i, 2])))
+                        pmol.RemoveAllConformers()
+                        pmol.AddConformer(pconf, assignId=True)
+                        pmol.SetProp("_Name", f"vec_{cand['frag_id'][:8]}")
+                        try:
+                            mb = Chem.MolToMolBlock(pmol, kekulize=False)
+                        except Exception:
+                            continue
+                        best_hit = {
+                            "_score": score,
+                            "frag_id": cand["frag_id"],
+                            "smiles": cand["smiles"],
+                            "attachment_smiles": cand["attachment_smiles"],
+                            "interaction_type": cand["interaction_type"],
+                            "nr_clusters": int(cand["nr_count"]),
+                            "pmi_score": round(float(cand["pmi_score"]), 2),
+                            "link_dist_angstrom": round(link_dist, 2),
+                            "vector_align_deg": align_angle,
+                            "min_protein_dist": round(wall_d, 2),
+                            "mw": round(float(cand["mw"]), 1),
+                            "clogp": round(float(cand["clogp"]), 2),
+                            "sa_score": round(float(cand["sa_score"]), 2),
+                            "exemplar": f"{ex['pdb_id']}:{ex['ligand_ccd']}",
+                            "_mol_block": mb,
+                        }
+        if best_hit is not None:
+            matches.append(best_hit)
+
+    matches.sort(key=lambda x: x["_score"], reverse=True)
+    matches = matches[:top_k]
+
+    for m in matches:
+        mb = m.pop("_mol_block")
+        m.pop("_score", None)
+        if output_sdf_path is not None:
+            sdf_chunks.append(
+                mb.rstrip()
+                + f"\n> <ATTACHMENT_SMILES>\n{m['attachment_smiles']}\n\n"
+                + f"> <LINK_DIST_A>\n{m['link_dist_angstrom']}\n\n"
+                + f"> <VECTOR_ALIGN_DEG>\n{m['vector_align_deg']}\n\n$$$$\n"
+            )
+    if output_sdf_path is not None and sdf_chunks:
+        out_p = Path(output_sdf_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text("".join(sdf_chunks), encoding="utf-8")
+
+    return {
+        "target_name": target_name,
+        "anchor_residue": f"{anchor_pr.res_name} {anchor_pr.res_seq} ({anchor_pr.chain_id})",
+        "core_exit_xyz": list(core_exit_xyz),
+        "match_count": len(matches),
+        "output_sdf_path": str(output_sdf_path) if output_sdf_path else None,
+        "matches": matches,
+    }

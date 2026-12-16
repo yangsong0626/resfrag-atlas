@@ -157,6 +157,10 @@ _STATIC_INDEX_HTML = r"""<!doctype html>
           <option value="96">96</option>
         </select>
       </label>
+      <label style="flex-direction:row;align-items:center;gap:6px;margin-top:14px;color:var(--text);">
+        <input type="checkbox" id="chkCleanSingle" onchange="renderSingleCards()" /> Oral MedChem Clean
+      </label>
+      <button class="btn-sm" style="margin-top:14px" onclick="exportSingleCsv()">Export CSV</button>
     </div>
     <div class="legend">
       <div><span class="dot-coral"></span>Interacting atoms highlighted &nbsp;|&nbsp; <span class="dot-teal"></span><code>[*]</code> Synthetic exit vectors</div>
@@ -363,6 +367,27 @@ async function loadAndRenderAA(aa) {
   renderSingleCards();
 }
 
+function isClientMedchemClean(sm) {
+  if (!sm) return false;
+  if (/P\(=O\)|\[N\+\]\(C\)\(C\)/.test(sm)) return false;
+  const ohCount = (sm.match(/\(O\)|CO\b/g) || []).length;
+  if (ohCount >= 3 && /C1O/.test(sm)) return false;
+  return true;
+}
+
+function exportSingleCsv() {
+  if (!lastSingleRows.length) return;
+  const cols = ['part','interaction_type','frag_level','attachment_smiles','smiles','nr_count','pmi_score','enrichment_ratio','mw','clogp','tpsa','sa_score'];
+  const lines = [cols.join(',')];
+  for (const r of lastSingleRows) {
+    lines.push(cols.map(c => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(','));
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  a.download = `resfrag_${selectedAA}_fragments.csv`;
+  a.click();
+}
+
 function renderSingleCards() {
   const raw = aaDataCache.get(selectedAA) || [];
   const part = document.getElementById('partSel').value;
@@ -371,6 +396,7 @@ function renderSingleCards() {
   const sortBy = document.getElementById('sortSel').value;
   const minCl = Number(document.getElementById('minCl').value || 1);
   const maxMw = Number(document.getElementById('maxMw').value || 9999);
+  const cleanOnly = document.getElementById('chkCleanSingle').checked;
   const topK = Number(document.getElementById('topKSel').value || 48);
 
   let rows = raw.filter(r =>
@@ -378,7 +404,8 @@ function renderSingleCards() {
     r.frag_level === level &&
     (!itype || r.interaction_type === itype) &&
     r.nr_count >= minCl &&
-    r.mw <= maxMw
+    r.mw <= maxMw &&
+    (!cleanOnly || isClientMedchemClean(r.smiles))
   );
 
   rows.sort((a, b) => {

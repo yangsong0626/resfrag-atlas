@@ -402,4 +402,71 @@ def detect_interactions(
                     hit_atoms = tuple(l_idxs[int(i)] for i in hit_pos)
                     _add("sidechain", "Hydrophobic", hit_atoms, float(min_per_lig[hit_pos].min()))
 
+        # --- 9. V2: Conserved Water-Mediated H-Bond Bridges (WaterBridged) ---
+        if etl_cfg.include_water_bridges and cpx.nearby_waters:
+            res_polar_names = set(chem.hbd_atoms) | set(chem.hba_atoms)
+            res_polar_pts = [res.atoms[an] for an in res_polar_names if an in res.atoms]
+            lig_polar_idxs = sorted(lig_feat.hbd_idxs | lig_feat.hba_idxs)
+            if res_polar_pts and lig_polar_idxs:
+                r_pol_arr = np.stack(res_polar_pts, axis=0)
+                l_pol_arr = coords[lig_polar_idxs]
+                best_wb: Optional[tuple[float, int]] = None
+                for wp in cpx.nearby_waters:
+                    d_res = float(np.linalg.norm(r_pol_arr - wp, axis=1).min())
+                    if d_res <= etl_cfg.water_bridge_dist_max:
+                        d_lig_all = np.linalg.norm(l_pol_arr - wp, axis=1)
+                        min_i = int(np.argmin(d_lig_all))
+                        d_lig = float(d_lig_all[min_i])
+                        if d_lig <= etl_cfg.water_bridge_dist_max:
+                            tot_d = d_res + d_lig
+                            if best_wb is None or tot_d < best_wb[0]:
+                                best_wb = (tot_d, lig_polar_idxs[min_i])
+                if best_wb is not None:
+                    _add("sidechain", "WaterBridged", (best_wb[1],), best_wb[0] * 0.5)
+
+        # --- 10. V2: Covalent Attachment (CYS/LYS/SER/TYR/HIS) ---
+        if etl_cfg.record_covalent and cpx.is_covalent and res.res_name in ("CYS", "LYS", "SER", "TYR", "HIS"):
+            nuc_atoms = {
+                "CYS": ("SG",), "LYS": ("NZ",), "SER": ("OG",), "TYR": ("OH",), "HIS": ("ND1", "NE2")
+            }[res.res_name]
+            best_cov: Optional[tuple[float, int]] = None
+            for an in nuc_atoms:
+                if an not in res.atoms:
+                    continue
+                d_all = np.linalg.norm(coords - res.atoms[an], axis=1)
+                min_i = int(np.argmin(d_all))
+                min_d = float(d_all[min_i])
+                if min_d < etl_cfg.covalent_cutoff_angstrom and (best_cov is None or min_d < best_cov[0]):
+                    best_cov = (min_d, min_i)
+            if best_cov is not None:
+                _add("sidechain", "Covalent", (best_cov[1],), best_cov[0])
+
+    # --- 11. V2: Catalytic Metal Coordination (ZN, MG, FE, MN, CU) ---
+    if etl_cfg.include_metals and cpx.nearby_metals:
+        donor_idxs = [
+            a.GetIdx() for a in cpx.ligand_mol.GetAtoms() if a.GetAtomicNum() in (7, 8, 16)
+        ]
+        if donor_idxs:
+            d_coords = coords[donor_idxs]
+            for m_ion in cpx.nearby_metals:
+                dists = np.linalg.norm(d_coords - m_ion.coord, axis=1)
+                hits = np.where(dists <= etl_cfg.metal_coord_dist_max)[0]
+                if len(hits) > 0:
+                    hit_atoms = tuple(sorted(donor_idxs[int(i)] for i in hits))
+                    results.append(
+                        DetectedInteraction(
+                            residue=m_ion.metal_code,
+                            chain_id=m_ion.chain_id,
+                            entity_id="",
+                            res_seq=m_ion.res_seq,
+                            part="metal",
+                            interaction_type="MetalCoord",
+                            ligand_atom_idxs=hit_atoms,
+                            distance=round(float(dists[hits].min()), 3),
+                            angle=None,
+                            frame_origin=m_ion.coord,
+                            frame_rot=np.eye(3, dtype=np.float64),
+                        )
+                    )
+
     return results

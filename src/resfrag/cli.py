@@ -189,6 +189,51 @@ def stream_etl(
     )
 
 
+@app.command("sync-incremental")
+def sync_incremental(
+    config: Path = typer.Option(Path("configs/full_rcsb.yaml"), "--config", "-c"),
+    since: Optional[str] = typer.Option(None, "--since", help="ISO release date YYYY-MM-DD (defaults to DB built_at_utc)"),
+    workers: Optional[int] = typer.Option(None, "--workers", "-w"),
+    rebuild_db: bool = typer.Option(True, "--rebuild-db/--no-rebuild-db"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Incrementally fetch & process newly released RCSB PDB entries since the last database build."""
+    _setup_logging(verbose)
+    cfg = PipelineConfig.from_yaml(config)
+    if workers is not None:
+        cfg.etl.workers = workers
+    cfg.ensure_dirs()
+
+    since_date = since
+    if not since_date and cfg.paths.db_path.exists():
+        ov = ResFragQueryEngine(cfg.paths.db_path).get_overview()
+        built = ov.get("metadata", {}).get("built_at_utc", "")
+        if len(built) >= 10:
+            since_date = built[:10]
+    if not since_date:
+        raise typer.BadParameter("Provide --since YYYY-MM-DD when no existing database metadata is found.")
+
+    console.print(f"[cyan]Querying RCSB for new PDB entries released >= {since_date}...[/cyan]")
+    new_ids = query_rcsb_ligand_entries(cfg.fetch, since_date=since_date)
+    console.print(f"[green]Found {len(new_ids):,} newly released qualifying PDB entries[/green]")
+    if not new_ids:
+        return
+
+    summary = run_streaming_etl_pipeline(
+        cfg=cfg,
+        pdb_ids=new_ids,
+        scratch_mmcif_dir=Path("/tmp/resfrag_incremental_batch"),
+        cleanup_batch_files=True,
+    )
+    console.print(
+        f"[bold green]Incremental ETL complete[/bold green]: {summary.processed_pdbs:,} new PDBs, "
+        f"{summary.total_rows:,} new rows."
+    )
+    if rebuild_db and summary.parquet_files_written > 0:
+        db_sum = build_sqlite_database(cfg)
+        console.print(f"[bold green]Rebuilt DB[/bold green]: {db_sum.db_path} ({db_sum.unique_pdbs:,} PDBs)")
+
+
 @app.command("build-ccd-index")
 def build_ccd_index_cmd(
     config: Path = typer.Option(Path("configs/full_rcsb.yaml"), "--config", "-c"),
@@ -513,6 +558,89 @@ def pocket_seed(
             f"{pf['exemplar_pdb']}:{pf['exemplar_ccd']}",
         )
     console.print(tbl)
+
+
+@app.command("match-vector")
+def match_vector_cmd(
+    core_xyz: str = typer.Option(..., "--core-xyz", help="Lead core growth point 'x,y,z'"),
+    anchor: str = typer.Option(..., "--anchor", help="Target residue 'CHAIN:RESSEQ' (e.g. A:189)"),
+    pdb_id: Optional[str] = typer.Option(None, "--pdb"),
+    file: Optional[Path] = typer.Option(None, "--file", "-f"),
+    core_dir: Optional[str] = typer.Option(None, "--core-dir", help="Optional growth direction 'dx,dy,dz'"),
+    max_dist: float = typer.Option(3.2, "--max-dist"),
+    db: Optional[Path] = typer.Option(None, "--db"),
+    out_sdf: Optional[Path] = typer.Option(None, "--out", "-o"),
+    top: int = typer.Option(12, "--top", "-k"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Find clash-free 3D fragments at an anchor residue whose [*] exit vector aligns with a lead core."""
+    from resfrag.pocket.analyzer import match_exit_vector_3d
+
+    resolved_db = db or _default_db()
+    c_parts = [float(x.strip()) for x in core_xyz.split(",")]
+    d_parts = [float(x.strip()) for x in core_dir.split(",")] if core_dir else None
+    res = match_exit_vector_3d(
+        db_path=resolved_db,
+        core_exit_xyz=(c_parts[0], c_parts[1], c_parts[2]),
+        anchor_residue=anchor,
+        structure_path=file,
+        pdb_id=pdb_id,
+        core_dir_xyz=(d_parts[0], d_parts[1], d_parts[2]) if d_parts else None,
+        max_link_dist=max_dist,
+        top_k=top,
+        mmcif_cache_dir=resolved_db.parent / "mmcif",
+        output_sdf_path=out_sdf,
+    )
+    if as_json:
+        typer.echo(json.dumps(res, indent=2))
+        return
+    tbl = Table(title=f"3D Exit-Vector Matches -> {res['anchor_residue']} ({res['match_count']} found)")
+    tbl.add_column("Attachment SMILES", style="green")
+    tbl.add_column("Interaction", style="magenta")
+    tbl.add_column("Link Dist (A)", justify="right", style="cyan")
+    tbl.add_column("Angle (deg)", justify="right")
+    tbl.add_column("Clusters", justify="right")
+    tbl.add_column("PMI", justify="right")
+    tbl.add_column("Exemplar")
+    for m in res["matches"]:
+        tbl.add_row(
+            m["attachment_smiles"], m["interaction_type"],
+            f"{m['link_dist_angstrom']:.2f}",
+            f"{m['vector_align_deg']:.1f}" if m["vector_align_deg"] is not None else "-",
+            str(m["nr_clusters"]), f"{m['pmi_score']:+.2f}", m["exemplar"],
+        )
+    console.print(tbl)
+
+
+@app.command("install-mcp")
+def install_mcp(
+    config_path: Path = typer.Option(
+        Path.home() / ".gemini" / "config" / "mcp_config.json",
+        "--mcp-config",
+        help="Target MCP JSON config file to register resfrag-atlas into",
+    ),
+    db: Optional[Path] = typer.Option(None, "--db"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print config JSON without writing to disk"),
+) -> None:
+    """Register resfrag-mcp (8 Agent tools) into your global Antigravity MCP config."""
+    import shutil
+    import sys
+
+    resolved_db = (db or _default_db()).resolve()
+    mcp_bin = shutil.which("resfrag-mcp") or str(Path(sys.executable).parent / "resfrag-mcp")
+    entry = {
+        "command": mcp_bin,
+        "env": {"RESFRAG_DB_PATH": str(resolved_db)},
+    }
+    if dry_run:
+        typer.echo(json.dumps({"mcpServers": {"resfrag-atlas": entry}}, indent=2))
+        return
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    data.setdefault("mcpServers", {})["resfrag-atlas"] = entry
+    config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    console.print(f"[bold green]Registered resfrag-atlas MCP server[/bold green] -> {config_path}")
+    console.print(f"  command: {mcp_bin}\n  RESFRAG_DB_PATH: {resolved_db}")
 
 
 @app.command("export-pages")
