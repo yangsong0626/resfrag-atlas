@@ -433,6 +433,88 @@ def pair(
     console.print(tbl)
 
 
+@app.command("pocket-seed")
+def pocket_seed(
+    pdb_id: Optional[str] = typer.Option(None, "--pdb", help="4-letter RCSB PDB ID (auto-fetched & cached)"),
+    file: Optional[Path] = typer.Option(None, "--file", "-f", help="Local .pdb / .cif / .cif.gz protein structure"),
+    db: Optional[Path] = typer.Option(None, "--db"),
+    ligand_ccd: Optional[str] = typer.Option(None, "--ligand", help="Reference ligand CCD code defining the pocket"),
+    center: Optional[str] = typer.Option(None, "--center", help="Pocket center 'x,y,z' in Angstroms"),
+    residues: Optional[str] = typer.Option(None, "--residues", help="Explicit hotspots like 'A:189,A:215,A:228'"),
+    radius: float = typer.Option(6.5, "--radius"),
+    max_placed: int = typer.Option(30, "--max-placed"),
+    min_clusters: int = typer.Option(3, "--min-clusters"),
+    mw_max: float = typer.Option(240.0, "--mw-max"),
+    medchem_clean: bool = typer.Option(True, "--medchem-clean/--no-medchem-clean"),
+    out_sdf: Optional[Path] = typer.Option(None, "--out", "-o", help="Write 3D placed fragment cloud to .sdf"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Analyze a target protein pocket and project clash-free 3D PDB-validated fragments into it."""
+    from resfrag.pocket.analyzer import analyze_and_seed_pocket
+
+    resolved_db = db or _default_db()
+    center_tup = None
+    if center:
+        parts = [float(x.strip()) for x in center.split(",")]
+        if len(parts) != 3:
+            raise typer.BadParameter("--center must be 'x,y,z'")
+        center_tup = (parts[0], parts[1], parts[2])
+    res_list = [x.strip() for x in residues.split(",") if x.strip()] if residues else None
+
+    result = analyze_and_seed_pocket(
+        db_path=resolved_db,
+        structure_path=file,
+        pdb_id=pdb_id,
+        ligand_ccd=ligand_ccd,
+        center=center_tup,
+        pocket_radius=radius,
+        hotspot_residues=res_list,
+        max_total_placed=max_placed,
+        min_nr_clusters=min_clusters,
+        mw_max=mw_max,
+        medchem_clean=medchem_clean,
+        mmcif_cache_dir=resolved_db.parent / "mmcif",
+        output_sdf_path=out_sdf,
+    )
+    if as_json:
+        compact = {k: v for k, v in result.items() if k not in ("pocket_pdb", "hotspot_pdb", "reference_ligand_pdb", "sdf_text")}
+        for pf in compact["placed_fragments"]:
+            pf.pop("mol_block", None)
+        typer.echo(json.dumps(compact, indent=2))
+        return
+
+    console.print(
+        f"[bold green]Pocket 3D Seeding complete[/bold green]: {result['target_name']} "
+        f"(ref={result['reference_ligand'] or 'custom'}, center={result['pocket_center']})"
+    )
+    if out_sdf:
+        console.print(f"  Saved 3D fragment cloud -> [cyan]{out_sdf}[/cyan] ({result['placed_count']} clash-free fragments)")
+
+    tbl = Table(title=f"Top Clash-Free 3D Projected Fragments ({result['placed_count']} placed)")
+    tbl.add_column("#", justify="right", style="dim")
+    tbl.add_column("Anchor", style="cyan")
+    tbl.add_column("Interaction", style="magenta")
+    tbl.add_column("Attachment SMILES ([*] exit)", style="green")
+    tbl.add_column("Clusters", justify="right")
+    tbl.add_column("PMI", justify="right")
+    tbl.add_column("Open [*]", justify="right")
+    tbl.add_column("Wall (A)", justify="right")
+    tbl.add_column("Exemplar")
+    for i, pf in enumerate(result["placed_fragments"][:20], start=1):
+        tbl.add_row(
+            str(i),
+            pf["anchor_label"],
+            pf["interaction_type"],
+            pf["attachment_smiles"],
+            str(pf["nr_clusters"]),
+            f"{pf['pmi_score']:+.2f}",
+            f"{pf['open_exit_vectors']}/{pf['total_exit_vectors']}",
+            f"{pf['min_protein_dist']:.2f}",
+            f"{pf['exemplar_pdb']}:{pf['exemplar_ccd']}",
+        )
+    console.print(tbl)
+
+
 @app.command("export-pages")
 def export_pages(
     db: Optional[Path] = typer.Option(None, "--db"),

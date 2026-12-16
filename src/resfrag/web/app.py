@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import tempfile
 from pathlib import Path
 
 from rdkit import Chem
@@ -13,6 +14,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
+from resfrag.pocket.analyzer import analyze_and_seed_pocket
 from resfrag.query.engine import ResFragQueryEngine
 from resfrag.web.complex3d import build_real_pdb_3d_scene
 
@@ -115,6 +117,13 @@ _INDEX_HTML = """<!doctype html>
   .toggles label { display:flex; align-items:center; gap:4px; cursor:pointer; }
   .legend3d { display:flex; flex-wrap:wrap; gap:14px; font-size:11px; color:var(--muted); margin-top:8px; align-items:center; }
   .sw { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:4px; vertical-align:middle; }
+  .pocket-layout { display:grid; grid-template-columns: 1.45fr 1fr; gap:16px; align-items:start; }
+  @media (max-width:1000px) { .pocket-layout { grid-template-columns:1fr; } }
+  #pocketViewer3d { width:100%; height:560px; background:#0b1220; border-radius:10px; position:relative; border:1px solid var(--border); }
+  .seed-list { max-height:560px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding-right:4px; }
+  .seed-item { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; cursor:pointer; transition:.15s; font-size:12px; }
+  .seed-item:hover { border-color:var(--accent); }
+  .seed-item.active { border-color:#10b981; box-shadow:0 0 0 2px rgba(16,185,129,.35); }
   .hidden { display:none !important; }
 </style>
 </head>
@@ -127,6 +136,7 @@ _INDEX_HTML = """<!doctype html>
   <div class="tabs">
     <button class="tab active" id="tabSingle" onclick="switchTab('single')">20-AA Dictionary</button>
     <button class="tab" id="tabPair" onclick="switchTab('pair')">Dual-Residue Bridges</button>
+    <button class="tab" id="tabPocket" onclick="switchTab('pocket')">Pocket 3D Seeder</button>
   </div>
 </header>
 
@@ -190,6 +200,56 @@ _INDEX_HTML = """<!doctype html>
       <button class="tab active" onclick="loadPair()">Search Bridges</button>
     </div>
     <div class="cards" id="cardsPair"></div>
+  </section>
+
+  <section id="viewPocket" class="hidden">
+    <div class="controls">
+      <label>RCSB PDB ID
+        <input id="pkPdbId" type="text" value="3PTB" placeholder="e.g. 3PTB, 1IEP" style="width:100px" />
+      </label>
+      <label>Or Upload .pdb / .cif
+        <input id="pkFile" type="file" accept=".pdb,.cif,.ent,.mmcif" style="width:190px;padding:4px" />
+      </label>
+      <label>Ref Ligand CCD (optional)
+        <input id="pkLig" type="text" placeholder="auto-detect" style="width:100px" />
+      </label>
+      <label>Center x,y,z (optional)
+        <input id="pkCenter" type="text" placeholder="e.g. 12,34,56" style="width:120px" />
+      </label>
+      <label>Max Placed
+        <input id="pkMax" type="number" value="25" min="5" max="80" style="width:70px" />
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:6px;margin-top:14px;color:var(--text);">
+        <input type="checkbox" id="pkClean" checked /> Oral MedChem Clean
+      </label>
+      <button class="tab active" style="margin-top:12px" onclick="runPocketSeeder()">Generate 3D Fragment Cloud</button>
+      <button class="tab" id="btnDlSdf" style="margin-top:12px" disabled onclick="downloadPocketSdf()">Download .SDF</button>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px;font-size:12px;color:var(--muted);">
+      <span>Quick presets:</span>
+      <button class="btn-sm" onclick="presetPocket('3PTB','BEN')">3PTB (Trypsin S1)</button>
+      <button class="btn-sm" onclick="presetPocket('1IEP','STI')">1IEP (ABL Kinase)</button>
+      <button class="btn-sm" onclick="presetPocket('7AEY','R8T')">7AEY (Neuraminidase)</button>
+      <span style="margin-left:auto;display:flex;gap:12px;align-items:center;">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="pkShowRef" checked onchange="renderPocket3D()" /> Native Ligand (Translucent)</label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="pkShowAll" checked onchange="renderPocket3D()" /> Show All Seeds</label>
+      </span>
+    </div>
+    <div id="pkStatus" style="font-size:12px;color:var(--accent);margin-bottom:10px;">
+      Enter any 4-letter RCSB PDB ID or upload a local .pdb/.cif file to project clash-free 3D ResFrag fragments directly into the binding pocket.
+    </div>
+    <div class="pocket-layout">
+      <div>
+        <div id="pocketViewer3d"></div>
+        <div class="legend3d">
+          <span><span class="sw" style="background:#38bdf8"></span>Pocket Hotspots</span>
+          <span><span class="sw" style="background:#10b981"></span>Selected 3D Fragment Seed</span>
+          <span><span class="sw" style="background:#fbbf24"></span>Other Placed Seeds</span>
+          <span><span class="sw" style="background:#94a3b8"></span>Native Reference Ligand (stripped for clash check)</span>
+        </div>
+      </div>
+      <div class="seed-list" id="pkSeedList"></div>
+    </div>
   </section>
 </main>
 
@@ -269,9 +329,150 @@ async function init() {
 function switchTab(t) {
   document.getElementById('viewSingle').classList.toggle('hidden', t!=='single');
   document.getElementById('viewPair').classList.toggle('hidden', t!=='pair');
+  document.getElementById('viewPocket').classList.toggle('hidden', t!=='pocket');
   document.getElementById('tabSingle').classList.toggle('active', t==='single');
   document.getElementById('tabPair').classList.toggle('active', t==='pair');
+  document.getElementById('tabPocket').classList.toggle('active', t==='pocket');
   if (t==='pair') loadPair();
+}
+
+let pocketResult = null;
+let selectedSeedIdx = 0;
+
+function presetPocket(pdb, lig) {
+  document.getElementById('pkPdbId').value = pdb;
+  document.getElementById('pkLig').value = lig || '';
+  document.getElementById('pkCenter').value = '';
+  document.getElementById('pkFile').value = '';
+  runPocketSeeder();
+}
+
+async function runPocketSeeder() {
+  const statusEl = document.getElementById('pkStatus');
+  const fileInput = document.getElementById('pkFile');
+  const payload = {
+    pdb_id: document.getElementById('pkPdbId').value.trim(),
+    ligand_ccd: document.getElementById('pkLig').value.trim(),
+    center: document.getElementById('pkCenter').value.trim(),
+    max_placed: Number(document.getElementById('pkMax').value || 25),
+    medchem_clean: document.getElementById('pkClean').checked,
+  };
+  if (fileInput.files && fileInput.files.length > 0) {
+    const f = fileInput.files[0];
+    payload.filename = f.name;
+    payload.structure_content = await f.text();
+    payload.pdb_id = '';
+  }
+  statusEl.textContent = `Analyzing pocket & projecting clash-free 3D fragments from 82,768-PDB atlas...`;
+  document.getElementById('btnDlSdf').disabled = true;
+  document.getElementById('pkSeedList').innerHTML = '';
+
+  const resp = await fetch('/api/pocket-seed', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    statusEl.textContent = `Error: ${data.error || resp.statusText}`;
+    return;
+  }
+  pocketResult = data;
+  selectedSeedIdx = 0;
+  document.getElementById('btnDlSdf').disabled = !data.sdf_text;
+  const hsText = (data.hotspots || []).map(h => `${h.label}(${h.placed_count})`).join(', ');
+  statusEl.textContent =
+    `${data.target_name} | Ref: ${data.reference_ligand || 'custom'} | Placed ${data.placed_count} clash-free 3D fragments across hotspots: ${hsText}`;
+  renderPocketSeedList();
+  renderPocket3D();
+}
+
+function renderPocketSeedList() {
+  const box = document.getElementById('pkSeedList');
+  if (!pocketResult || !pocketResult.placed_fragments.length) {
+    box.innerHTML = '<div style="color:var(--muted)">No clash-free fragments placed. Try unchecking Oral MedChem Clean or enlarging pocket radius.</div>';
+    return;
+  }
+  box.innerHTML = pocketResult.placed_fragments.map((pf, idx) => `
+    <div class="seed-item${idx===selectedSeedIdx?' active':''}" onclick="selectPocketSeed(${idx})">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <strong style="color:var(--accent)">#${idx+1} ${pf.anchor_label} · <span style="color:#f472b6">${pf.interaction_type}</span></strong>
+        <span class="chip hi">${pf.nr_clusters} cl · PMI ${pf.pmi_score>=0?'+':''}${pf.pmi_score.toFixed(2)}</span>
+      </div>
+      <div class="smiles" style="margin-bottom:5px;">${pf.attachment_smiles}</div>
+      <div class="metrics">
+        <span class="chip">Open [*] ${pf.open_exit_vectors}/${pf.total_exit_vectors}</span>
+        <span class="chip">Wall ${pf.min_protein_dist} A</span>
+        <span class="chip">MW ${Math.round(pf.mw)}</span>
+        <span class="chip">cLogP ${pf.clogp.toFixed(1)}</span>
+        <span class="chip">${pf.exemplar_pdb}:${pf.exemplar_ccd}</span>
+      </div>
+    </div>`).join('');
+}
+
+function selectPocketSeed(idx) {
+  selectedSeedIdx = idx;
+  renderPocketSeedList();
+  renderPocket3D();
+}
+
+function renderPocket3D() {
+  const vEl = document.getElementById('pocketViewer3d');
+  vEl.innerHTML = '';
+  if (!pocketResult || !window.$3Dmol) return;
+  const viewer = $3Dmol.createViewer(vEl, { backgroundColor: '#0b1220' });
+  const showRef = document.getElementById('pkShowRef').checked;
+  const showAll = document.getElementById('pkShowAll').checked;
+
+  // 1. Pocket context (subtle gray)
+  if (pocketResult.pocket_pdb) {
+    const mP = viewer.addModel(pocketResult.pocket_pdb, 'pdb');
+    mP.setStyle({}, { stick: { radius: 0.08, colorscheme: 'grayCarbon', opacity: 0.35 }, line: { color: '#475569', opacity: 0.45 } });
+  }
+  // 2. Highlighted hotspot residues (cyan sticks)
+  const focusModels = [];
+  if (pocketResult.hotspot_pdb) {
+    const mH = viewer.addModel(pocketResult.hotspot_pdb, 'pdb');
+    mH.setStyle({}, { stick: { radius: 0.16, colorscheme: 'cyanCarbon', opacity: 0.85 } });
+    focusModels.push(mH);
+  }
+  // 3. Optional native reference ligand (translucent white/gray overlay for validation)
+  if (showRef && pocketResult.reference_ligand_pdb) {
+    const mRef = viewer.addModel(pocketResult.reference_ligand_pdb, 'pdb');
+    mRef.setStyle({}, { stick: { radius: 0.14, colorscheme: 'whiteCarbon', opacity: 0.45 } });
+    focusModels.push(mRef);
+  }
+  // 4. Placed 3D ResFrag fragments
+  const frags = pocketResult.placed_fragments || [];
+  frags.forEach((pf, idx) => {
+    const isSel = idx === selectedSeedIdx;
+    if (!showAll && !isSel) return;
+    const mF = viewer.addModel(pf.mol_block, 'sdf');
+    if (isSel) {
+      mF.setStyle({}, { stick: { radius: 0.25, colorscheme: 'greenCarbon' }, sphere: { scale: 0.23, colorscheme: 'greenCarbon' } });
+      focusModels.push(mF);
+    } else {
+      mF.setStyle({}, { stick: { radius: 0.12, colorscheme: 'yellowCarbon', opacity: 0.55 } });
+    }
+  });
+
+  viewer.resize();
+  try {
+    viewer.zoomTo({ model: focusModels.length ? focusModels : undefined });
+    viewer.zoom(0.85);
+  } catch (e) {
+    viewer.zoomTo();
+  }
+  viewer.render();
+}
+
+function downloadPocketSdf() {
+  if (!pocketResult || !pocketResult.sdf_text) return;
+  const blob = new Blob([pocketResult.sdf_text], { type: 'chemical/x-mdl-sdfile' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${pocketResult.target_name || 'pocket'}_resfrag_3d_seeds.sdf`;
+  a.click();
 }
 
 async function loadLookup() {
@@ -706,6 +907,52 @@ def create_app(
             return JSONResponse({"error": "Real PDB structure not available locally"}, status_code=404)
         return JSONResponse(scene)
 
+    async def api_pocket_seed(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+
+        pdb_id = (body.get("pdb_id") or "").strip() or None
+        lig_ccd = (body.get("ligand_ccd") or "").strip() or None
+        center_s = (body.get("center") or "").strip()
+        center_tup = None
+        if center_s:
+            try:
+                pts = [float(x.strip()) for x in center_s.split(",")]
+                if len(pts) == 3:
+                    center_tup = (pts[0], pts[1], pts[2])
+            except ValueError:
+                return JSONResponse({"error": "center must be 'x,y,z'"}, status_code=400)
+        max_placed = min(80, max(5, int(body.get("max_placed") or 25)))
+        medchem_clean = bool(body.get("medchem_clean", True))
+        struct_content = body.get("structure_content")
+        filename = (body.get("filename") or "upload.pdb").strip()
+
+        tmp_path: Path | None = None
+        try:
+            if struct_content:
+                suffix = Path(filename).suffix or ".pdb"
+                with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8") as tf:
+                    tf.write(struct_content)
+                    tmp_path = Path(tf.name)
+            result = analyze_and_seed_pocket(
+                db_path=db_p,
+                structure_path=tmp_path,
+                pdb_id=None if tmp_path else pdb_id,
+                ligand_ccd=lig_ccd,
+                center=center_tup,
+                max_total_placed=max_placed,
+                medchem_clean=medchem_clean,
+                mmcif_cache_dir=mmcif_p,
+            )
+            return JSONResponse(result)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
     async def api_svg(req: Request) -> Response:
         smiles = req.query_params.get("smiles", "")
         contacts = req.query_params.get("contacts", "")
@@ -720,6 +967,7 @@ def create_app(
             Route("/api/pair", api_pair),
             Route("/api/exemplars", api_exemplars),
             Route("/api/complex3d", api_complex3d),
+            Route("/api/pocket-seed", api_pocket_seed, methods=["POST"]),
             Route("/api/svg", api_svg),
         ]
     )

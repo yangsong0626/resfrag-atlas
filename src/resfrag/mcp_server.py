@@ -230,6 +230,61 @@ def lookup_residue_pair_fragments(
     return json.dumps(rows, indent=2)
 
 
+@mcp.tool()
+def analyze_pocket_3d(
+    pdb_id: Optional[str] = None,
+    structure_path: Optional[str] = None,
+    ligand_ccd: Optional[str] = None,
+    center: Optional[list[float]] = None,
+    hotspot_residues: Optional[list[str]] = None,
+    pocket_radius: float = 6.5,
+    max_total_placed: int = 25,
+    min_nr_clusters: int = 3,
+    mw_max: float = 240.0,
+    medchem_clean: bool = True,
+    output_sdf_path: Optional[str] = None,
+) -> str:
+    """Analyze a target protein binding pocket and project clash-free 3D PDB-validated fragments into it.
+
+    Provide either a 4-letter RCSB `pdb_id` (auto-fetched & cached) or a local `structure_path` (.pdb/.cif),
+    plus a pocket definition via `ligand_ccd` (reference ligand stripped for seeding), `center=[x,y,z]`,
+    or `hotspot_residues=['A:189', 'A:215']`. Optionally writes a multi-molecule 3D `.sdf` file to
+    `output_sdf_path` with all fragments positioned directly in the target pocket coordinate frame.
+    """
+    from resfrag.pocket.analyzer import analyze_and_seed_pocket
+
+    db_p = _default_db_path()
+    center_tup = (float(center[0]), float(center[1]), float(center[2])) if center and len(center) == 3 else None
+    result = analyze_and_seed_pocket(
+        db_path=db_p,
+        structure_path=structure_path,
+        pdb_id=pdb_id,
+        ligand_ccd=ligand_ccd,
+        center=center_tup,
+        pocket_radius=pocket_radius,
+        hotspot_residues=hotspot_residues,
+        max_total_placed=max_total_placed,
+        min_nr_clusters=min_nr_clusters,
+        mw_max=mw_max,
+        medchem_clean=medchem_clean,
+        mmcif_cache_dir=db_p.parent / "mmcif",
+        output_sdf_path=output_sdf_path,
+    )
+    compact = {
+        "target_name": result["target_name"],
+        "pocket_center": result["pocket_center"],
+        "reference_ligand": result["reference_ligand"],
+        "hotspots": result["hotspots"],
+        "placed_count": result["placed_count"],
+        "output_sdf_path": output_sdf_path,
+        "placed_fragments": [
+            {k: v for k, v in pf.items() if k != "mol_block"}
+            for pf in result["placed_fragments"]
+        ],
+    }
+    return json.dumps(compact, indent=2)
+
+
 def main() -> None:
     mcp.run()
 

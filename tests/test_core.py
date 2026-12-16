@@ -172,4 +172,16 @@ def test_pilot_db_queries_and_web_api() -> None:
         assert r_multi.status_code == 200
         assert "ATOM" in r_multi.json()["target_residue_pdb"]
 
+        # Verify POST /api/pocket-seed end-to-end on cached 7AEY structure
+        pk_resp = client.post(
+            "/api/pocket-seed",
+            json={"pdb_id": "7AEY", "ligand_ccd": "R8T", "max_placed": 10, "medchem_clean": False},
+        )
+        assert pk_resp.status_code == 200
+        pk_data = pk_resp.json()
+        assert pk_data["target_name"] == "7AEY"
+        assert len(pk_data["hotspots"]) >= 1
+        assert pk_data["placed_count"] >= 1
+        assert "$$$$" in pk_data["sdf_text"]
+
 

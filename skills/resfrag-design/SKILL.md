@@ -32,3 +32,7 @@ Use this skill whenever designing, growing, or optimizing small molecules for a 
 1. Identify the liability fragment in the current lead (e.g., carboxylic acid hurting CNS permeability, amidine hurting oral bioavailability) and the key residue it binds.
 2. Call `find_interaction_bioisosteres(query_smiles=..., residue=..., interaction_type=..., max_tanimoto=0.45, tpsa_max=..., clogp_min=...)`.
 3. Cross-check top replacements with `explain_fragment_preference` to verify selectivity profile before enumerating analogs.
+
+### 3. Direct 3D Pocket Seeding (Structure-Based Fragment Cloud)
+1. When you have a target protein `.pdb`/`.cif` file or a 4-letter RCSB PDB ID, call `analyze_pocket_3d(pdb_id=..., ligand_ccd=..., medchem_clean=True, output_sdf_path="pocket_seeds.sdf")` (or pass `center=[x,y,z]` / `hotspot_residues=["A:189", ...]`).
+2. The tool projects PDB-validated fragments via each hotspot's canonical local frame directly into the target pocket, filters out steric clashes, counts open `[*]` exit vectors, and exports an annotated 3D `.sdf` ready for docking, fragment linking, or visualization.
