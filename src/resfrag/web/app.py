@@ -386,7 +386,7 @@ function exportSingleCsv() {
     lines.push(cols.map(c => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(','));
   }
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  a.href = URL.createObjectURL(new Blob([lines.join('\\n')], { type: 'text/csv' }));
   a.download = `resfrag_${selectedAA}_fragments.csv`;
   a.click();
 }
