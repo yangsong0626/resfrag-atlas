@@ -176,12 +176,14 @@ CODE1_TO_CODE3: dict[str, str] = {v.code1: k for k, v in AMINO_ACID_CHEM.items()
 
 
 def normalize_residue_name(name: str) -> str:
-    """Normalize 1-letter/3-letter residue code or catalytic metal code to uppercase."""
+    """Normalize 1-letter/3-letter residue code, BACKBONE/BB, or catalytic metal code to uppercase."""
     s = name.strip().upper()
+    if s in ("BACKBONE", "BB"):
+        return "BACKBONE"
     if s in AMINO_ACID_CHEM or s in CATALYTIC_METALS:
         return s
     if s in CODE1_TO_CODE3:
         return CODE1_TO_CODE3[s]
     raise ValueError(
-        f"Unsupported residue/metal '{name}'. Expected one of {STANDARD_20_AAS + CATALYTIC_METALS} or 1-letter AA code."
+        f"Unsupported residue/metal '{name}'. Expected one of {STANDARD_20_AAS + CATALYTIC_METALS + ('BACKBONE',)} or 1-letter AA code."
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional
@@ -60,27 +61,158 @@ class ResFragQueryEngine:
                 SELECT
                     residue,
                     COUNT(DISTINCT frag_id) AS unique_building_blocks,
+                    SUM(CASE WHEN part = 'sidechain' THEN nr_druglike_clusters ELSE 0 END) AS sidechain_hits,
+                    SUM(CASE WHEN part IN ('backbone_N', 'backbone_O') THEN nr_druglike_clusters ELSE 0 END) AS backbone_hits,
                     SUM(nr_druglike_clusters) AS druglike_cluster_hits
                 FROM residue_fragment_stats
-                WHERE part = 'sidechain' AND frag_level = 'building_block'
+                WHERE frag_level = 'building_block'
                 GROUP BY residue
                 ORDER BY residue
             """).fetchall()
+            bb_row = con.execute("""
+                SELECT
+                    COUNT(DISTINCT frag_id) AS unique_building_blocks,
+                    SUM(nr_druglike_clusters) AS druglike_cluster_hits
+                FROM residue_fragment_stats
+                WHERE part IN ('backbone_N', 'backbone_O') AND frag_level = 'building_block'
+            """).fetchone()
             itype_rows = con.execute("""
                 SELECT
                     interaction_type,
                     COUNT(*) AS bucket_count,
                     SUM(nr_druglike_clusters) AS druglike_cluster_hits
                 FROM residue_fragment_stats
-                WHERE part = 'sidechain' AND frag_level = 'building_block'
+                WHERE frag_level = 'building_block'
                 GROUP BY interaction_type
                 ORDER BY druglike_cluster_hits DESC
             """).fetchall()
         return {
             "metadata": meta,
             "amino_acids": [dict(r) for r in aa_rows],
+            "backbone_summary": dict(bb_row) if bb_row else {"unique_building_blocks": 0, "druglike_cluster_hits": 0},
             "interaction_types": [dict(r) for r in itype_rows],
         }
+
+    def lookup_backbone_fragments(
+        self,
+        part: str = "backbone",
+        interaction_types: Optional[list[str]] = None,
+        frag_level: str = "building_block",
+        sort_by: str = "balanced",
+        exclude_cofactors: bool = True,
+        exclude_pains: bool = True,
+        mw_max: Optional[float] = None,
+        clogp_min: Optional[float] = None,
+        clogp_max: Optional[float] = None,
+        tpsa_max: Optional[float] = None,
+        min_nr_clusters: int = 1,
+        has_exit_vector: bool = False,
+        top_k: int = 20,
+        include_exemplars: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Lookup residue-independent peptide backbone (N-H / C=O) fragments pooled across all 20 AAs."""
+        parts = ["backbone_N", "backbone_O"] if part in ("backbone", "all", "sidechain") else [part]
+        nr_expr = "s.nr_druglike_clusters" if exclude_cofactors else "s.nr_cluster_count"
+
+        where = [
+            f"s.part IN ({','.join('?' for _ in parts)})",
+            "s.frag_level = ?",
+        ]
+        params: list[Any] = [*parts, frag_level]
+        if interaction_types:
+            where.append(f"s.interaction_type IN ({','.join('?' for _ in interaction_types)})")
+            params.extend(interaction_types)
+        if exclude_cofactors:
+            where.append("f.is_cofactor_like = 0")
+        if exclude_pains:
+            where.append("f.pains_flag = 0")
+        if mw_max is not None:
+            where.append("f.mw <= ?")
+            params.append(float(mw_max))
+        if clogp_min is not None:
+            where.append("f.clogp >= ?")
+            params.append(float(clogp_min))
+        if clogp_max is not None:
+            where.append("f.clogp <= ?")
+            params.append(float(clogp_max))
+        if tpsa_max is not None:
+            where.append("f.tpsa <= ?")
+            params.append(float(tpsa_max))
+        if has_exit_vector:
+            where.append("f.n_exit_vectors >= 1")
+
+        sql = f"""
+            SELECT
+                'BACKBONE' AS residue,
+                s.part,
+                s.interaction_type,
+                s.frag_level,
+                s.frag_id,
+                f.smiles,
+                f.attachment_smiles,
+                MAX(s.contact_atom_idxs) AS contact_atom_idxs,
+                f.n_exit_vectors,
+                SUM({nr_expr}) AS nr_count,
+                SUM(s.nr_cluster_count) AS nr_cluster_count,
+                SUM(s.nr_druglike_clusters) AS nr_druglike_clusters,
+                SUM(s.raw_count) AS raw_count,
+                COUNT(DISTINCT s.residue) AS residue_span,
+                AVG(s.enrichment_ratio) AS enrichment_ratio,
+                AVG(s.pmi_score) AS pmi_score,
+                MIN(s.median_resolution) AS median_resolution,
+                AVG(s.mean_distance) AS mean_distance,
+                f.mw, f.heavy_atoms, f.clogp, f.tpsa, f.hbd, f.hba,
+                f.fsp3, f.qed, f.sa_score, f.pains_flag, f.is_cofactor_like
+            FROM residue_fragment_stats s
+            JOIN fragments f ON s.frag_id = f.frag_id
+            WHERE {' AND '.join(where)}
+            GROUP BY s.part, s.interaction_type, s.frag_level, s.frag_id
+            HAVING SUM({nr_expr}) >= ?
+            ORDER BY nr_count DESC
+            LIMIT ?
+        """
+        params.extend([int(min_nr_clusters), int(max(top_k * 5, 250))])
+
+        with self._connect() as con:
+            rows = [dict(r) for r in con.execute(sql, params).fetchall()]
+            for row in rows:
+                row["contact_atom_idxs"] = json.loads(row["contact_atom_idxs"] or "[]")
+                row["pains_flag"] = bool(row["pains_flag"])
+                row["is_cofactor_like"] = bool(row["is_cofactor_like"])
+                row["enrichment_ratio"] = round(float(row["enrichment_ratio"]), 2)
+                row["pmi_score"] = round(float(row["pmi_score"]), 2)
+                row["balanced_score"] = round(
+                    math.log1p(int(row["nr_count"])) * max(0.15, float(row["pmi_score"]) + 1.0), 3
+                )
+
+            if sort_by == "pmi":
+                rows.sort(key=lambda r: (r["pmi_score"], r["nr_count"]), reverse=True)
+            elif sort_by == "enrichment":
+                rows.sort(key=lambda r: (r["enrichment_ratio"], r["nr_count"]), reverse=True)
+            elif sort_by in ("frequency", "nr_count"):
+                rows.sort(key=lambda r: (r["nr_count"], r["pmi_score"]), reverse=True)
+            else:
+                rows.sort(key=lambda r: (r["balanced_score"], r["nr_count"]), reverse=True)
+            rows = rows[: int(top_k)]
+
+            if include_exemplars > 0:
+                for row in rows:
+                    ex_rows = con.execute(
+                        """
+                        SELECT pdb_id, chain_id, res_seq, residue, ligand_ccd, resolution, distance, angle
+                        FROM interaction_exemplars
+                        WHERE part = ? AND interaction_type = ? AND frag_level = ? AND frag_id = ?
+                          AND (? = 0 OR is_cofactor = 0)
+                        ORDER BY COALESCE(resolution, 99.0) ASC, distance ASC
+                        LIMIT ?
+                        """,
+                        (
+                            row["part"], row["interaction_type"], frag_level, row["frag_id"],
+                            int(exclude_cofactors), int(include_exemplars),
+                        ),
+                    ).fetchall()
+                    row["exemplars"] = [dict(e) for e in ex_rows]
+        return rows
 
     def lookup_residue_fragments(
         self,
@@ -100,8 +232,26 @@ class ResFragQueryEngine:
         top_k: int = 20,
         include_exemplars: int = 2,
     ) -> list[dict[str, Any]]:
-        """Lookup ranked PDB-validated fragments interacting with a specific amino acid."""
+        """Lookup ranked PDB-validated fragments interacting with a specific amino acid (or pooled BACKBONE)."""
         res3 = normalize_residue_name(residue)
+        if res3 == "BACKBONE":
+            return self.lookup_backbone_fragments(
+                part=part,
+                interaction_types=interaction_types,
+                frag_level=frag_level,
+                sort_by=sort_by,
+                exclude_cofactors=exclude_cofactors,
+                exclude_pains=exclude_pains,
+                mw_max=mw_max,
+                clogp_min=clogp_min,
+                clogp_max=clogp_max,
+                tpsa_max=tpsa_max,
+                min_nr_clusters=min_nr_clusters,
+                has_exit_vector=has_exit_vector,
+                top_k=top_k,
+                include_exemplars=include_exemplars,
+            )
+
         sort_col_map = {
             "balanced": "s.balanced_score DESC, nr_count DESC",
             "pmi": "s.pmi_score DESC, nr_count DESC",
@@ -112,13 +262,20 @@ class ResFragQueryEngine:
         order_clause = sort_col_map.get(sort_by, sort_col_map["balanced"])
         nr_expr = "s.nr_druglike_clusters" if exclude_cofactors else "s.nr_cluster_count"
 
+        if part == "all":
+            parts_list = ["sidechain", "backbone_N", "backbone_O"]
+        elif part == "backbone":
+            parts_list = ["backbone_N", "backbone_O"]
+        else:
+            parts_list = [part]
+
         where = [
             "s.residue = ?",
-            "s.part = ?",
+            f"s.part IN ({','.join('?' for _ in parts_list)})",
             "s.frag_level = ?",
             f"{nr_expr} >= ?",
         ]
-        params: list[Any] = [res3, part, frag_level, int(min_nr_clusters)]
+        params: list[Any] = [res3, *parts_list, frag_level, int(min_nr_clusters)]
 
         if interaction_types:
             placeholders = ",".join("?" for _ in interaction_types)
@@ -195,7 +352,7 @@ class ResFragQueryEngine:
                 if include_exemplars > 0:
                     ex_rows = con.execute(
                         """
-                        SELECT pdb_id, chain_id, res_seq, ligand_ccd, resolution, distance, angle
+                        SELECT pdb_id, chain_id, res_seq, residue, ligand_ccd, resolution, distance, angle
                         FROM interaction_exemplars
                         WHERE residue = ? AND part = ? AND interaction_type = ?
                           AND frag_level = ? AND frag_id = ?
@@ -204,7 +361,7 @@ class ResFragQueryEngine:
                         LIMIT ?
                         """,
                         (
-                            res3, part, row["interaction_type"], frag_level, row["frag_id"],
+                            res3, row["part"], row["interaction_type"], frag_level, row["frag_id"],
                             int(exclude_cofactors), int(include_exemplars),
                         ),
                     ).fetchall()
@@ -359,8 +516,16 @@ class ResFragQueryEngine:
     ) -> list[dict[str, Any]]:
         """Retrieve best-resolution PDB exemplars and canonical local-frame 3D MolBlocks."""
         res3 = normalize_residue_name(residue)
-        where = ["residue = ?", "part = ?", "frag_id = ?"]
-        params: list[Any] = [res3, part, frag_id]
+        where = ["frag_id = ?"]
+        params: list[Any] = [frag_id]
+        if res3 != "BACKBONE":
+            where.append("residue = ?")
+            params.append(res3)
+        if part == "backbone":
+            where.append("part IN ('backbone_N', 'backbone_O')")
+        elif part != "all":
+            where.append("part = ?")
+            params.append(part)
         if interaction_type:
             where.append("interaction_type = ?")
             params.append(interaction_type)

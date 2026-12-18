@@ -57,6 +57,10 @@ _STATIC_INDEX_HTML = r"""<!doctype html>
   .cat-polar { border-top:3px solid #34d399; }
   .cat-hydrophobic { border-top:3px solid #fbbf24; }
   .cat-special { border-top:3px solid #94a3b8; }
+  .bb-bar { display:flex; align-items:center; gap:10px; margin-bottom:12px; flex-wrap:wrap; }
+  .bb-btn { background:linear-gradient(135deg,#1e293b,#0f2937); border:1px solid #2dd4bf; border-radius:8px; padding:8px 14px; cursor:pointer; color:var(--text); display:flex; align-items:center; gap:10px; font-size:13px; transition:.15s; }
+  .bb-btn:hover { transform:translateY(-1px); box-shadow:0 0 0 2px rgba(45,212,191,.3); }
+  .bb-btn.active { border-color:var(--accent); box-shadow:0 0 0 2px rgba(56,189,248,.45); }
   .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--card); padding:12px 14px; border-radius:10px; border:1px solid var(--border); margin-bottom:18px; }
   .controls label { font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
   .controls select, .controls input { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:13px; }
@@ -105,13 +109,22 @@ _STATIC_INDEX_HTML = r"""<!doctype html>
 
 <main>
   <section id="viewSingle">
+    <div class="bb-bar">
+      <button class="bb-btn" id="btnBackbone" onclick="selectBackbone()">
+        <strong style="color:#2dd4bf">BACKBONE (N–H / C=O)</strong>
+        <span id="bbHitsSub" style="font-size:11px;color:var(--muted)">All 20 AAs pooled</span>
+      </button>
+      <span style="font-size:12px;color:var(--muted)">Universal peptide-backbone / hinge binders, or select any amino acid below (sidechain + backbone):</span>
+    </div>
     <div class="aa-grid" id="aaGrid"></div>
     <div class="controls">
       <label>Part
         <select id="partSel" onchange="renderSingleCards()">
-          <option value="sidechain" selected>Sidechain</option>
-          <option value="backbone_N">Backbone N (HBD)</option>
-          <option value="backbone_O">Backbone O (HBA)</option>
+          <option value="all" selected>All (Sidechain + Backbone)</option>
+          <option value="sidechain">Sidechain Only</option>
+          <option value="backbone">Backbone (N + O)</option>
+          <option value="backbone_N">Backbone N (HBD → Lig HBA)</option>
+          <option value="backbone_O">Backbone O (HBA → Lig HBD/XB)</option>
         </select>
       </label>
       <label>Interaction
@@ -333,6 +346,9 @@ async function init() {
 
   const aaCounts = {};
   for (const r of (ov.amino_acids || [])) aaCounts[r.residue] = r.druglike_cluster_hits;
+  const bbSum = ov.backbone_summary || {};
+  document.getElementById('bbHitsSub').textContent =
+    `${Number(bbSum.druglike_cluster_hits||0).toLocaleString()} hits · ${Number(bbSum.unique_building_blocks||0).toLocaleString()} fragments`;
 
   const grid = document.getElementById('aaGrid');
   const p1 = document.getElementById('pairR1');
@@ -344,7 +360,11 @@ async function init() {
     b.innerHTML = `<div class="code">${code}</div><div class="sub">${Number(aaCounts[code]||0).toLocaleString()} hits</div>`;
     b.onclick = () => {
       selectedAA = code;
+      document.getElementById('btnBackbone').classList.remove('active');
       document.querySelectorAll('.aa-btn').forEach(x => x.classList.toggle('active', x.dataset.aa === code));
+      if (code === 'GLY' && document.getElementById('partSel').value === 'sidechain') {
+        document.getElementById('partSel').value = 'backbone';
+      }
       loadAndRenderAA(code);
     };
     grid.appendChild(b);
@@ -352,6 +372,15 @@ async function init() {
     p2.add(new Option(code, code, code === 'TYR', code === 'TYR'));
   });
   await loadAndRenderAA(selectedAA);
+}
+
+function selectBackbone() {
+  selectedAA = 'BACKBONE';
+  document.getElementById('btnBackbone').classList.add('active');
+  document.querySelectorAll('.aa-btn').forEach(x => x.classList.remove('active'));
+  const ps = document.getElementById('partSel');
+  if (ps.value === 'sidechain' || ps.value === 'all') ps.value = 'backbone';
+  loadAndRenderAA('BACKBONE');
 }
 
 async function getAAData(aa) {
@@ -400,7 +429,7 @@ function renderSingleCards() {
   const topK = Number(document.getElementById('topKSel').value || 48);
 
   let rows = raw.filter(r =>
-    r.part === part &&
+    (part === 'all' || (part === 'backbone' ? (r.part === 'backbone_N' || r.part === 'backbone_O') : r.part === part)) &&
     r.frag_level === level &&
     (!itype || r.interaction_type === itype) &&
     r.nr_count >= minCl &&
@@ -428,9 +457,10 @@ function renderSingleCards() {
     const exLink = ex
       ? `<a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${ex.pdb_id}">${ex.pdb_id}:${ex.ligand_ccd} (${Number(ex.resolution||0).toFixed(2)}A)</a>`
       : '';
+    const partTag = r.part === 'sidechain' ? '' : `${r.part} · `;
     return `<div class="card">
       <div class="svg-wrap">
-        <span class="badge">${r.interaction_type}</span>
+        <span class="badge">${partTag}${r.interaction_type}</span>
         ${svg}
       </div>
       <div class="body">
@@ -889,10 +919,11 @@ function renderCurrent3D() {
   // Locate target residue 1 (exact auth_asym_id + auth_seq_id, or closest in pair mode)
   let targetAtoms = [];
   let ligAtoms = [];
+  const actualRes = (ex.residue && ex.residue !== 'BACKBONE') ? ex.residue : currentCtx.residue;
   if (ex.chain_id && ex.res_seq) {
-    targetAtoms = allAtoms.filter(a => !a.het && a.chain === ex.chain_id && a.resi === Number(ex.res_seq) && a.resn === currentCtx.residue);
+    targetAtoms = allAtoms.filter(a => !a.het && a.chain === ex.chain_id && a.resi === Number(ex.res_seq) && (!actualRes || actualRes === 'BACKBONE' || a.resn === actualRes));
     if (!targetAtoms.length) {
-      targetAtoms = allAtoms.filter(a => !a.het && a.resi === Number(ex.res_seq) && a.resn === currentCtx.residue);
+      targetAtoms = allAtoms.filter(a => !a.het && a.resi === Number(ex.res_seq) && (!actualRes || actualRes === 'BACKBONE' || a.resn === actualRes));
     }
   }
 
@@ -1118,6 +1149,57 @@ def export_static_pages(
         (aa_dir / f"{aa}.json").write_text(
             json.dumps(aa_rows, separators=(",", ":")), encoding="utf-8"
         )
+
+    # 2b. Export pooled BACKBONE.json (backbone_N + backbone_O across all 20 AAs)
+    bb_rows: list[dict[str, Any]] = []
+    for bb_part in ("backbone_N", "backbone_O"):
+        for level in levels:
+            for itype in ("HBA", "HBD", "HalogenBond"):
+                rows = eng.lookup_backbone_fragments(
+                    part=bb_part,
+                    interaction_types=[itype],
+                    frag_level=level,
+                    sort_by="balanced",
+                    exclude_cofactors=True,
+                    exclude_pains=True,
+                    min_nr_clusters=min_clusters_default,
+                    top_k=max(top_per_bucket, 80),
+                    include_exemplars=3,
+                )
+                for r in rows:
+                    bb_rows.append({
+                        "part": r["part"],
+                        "interaction_type": r["interaction_type"],
+                        "frag_level": r["frag_level"],
+                        "frag_id": r["frag_id"],
+                        "smiles": r["smiles"],
+                        "attachment_smiles": r["attachment_smiles"],
+                        "contact_atom_idxs": r["contact_atom_idxs"],
+                        "nr_count": r["nr_count"],
+                        "enrichment_ratio": round(float(r["enrichment_ratio"]), 2),
+                        "pmi_score": round(float(r["pmi_score"]), 2),
+                        "balanced_score": round(float(r["balanced_score"]), 3),
+                        "mw": round(float(r["mw"]), 1),
+                        "clogp": round(float(r["clogp"]), 2),
+                        "tpsa": round(float(r["tpsa"]), 1),
+                        "sa_score": round(float(r["sa_score"]), 2),
+                        "exemplars": [
+                            {
+                                "pdb_id": ex["pdb_id"],
+                                "chain_id": ex["chain_id"],
+                                "res_seq": ex["res_seq"],
+                                "residue": ex.get("residue", ""),
+                                "ligand_ccd": ex["ligand_ccd"],
+                                "resolution": round(float(ex["resolution"]), 2) if ex.get("resolution") is not None else None,
+                                "distance": round(float(ex["distance"]), 2) if ex.get("distance") is not None else None,
+                            }
+                            for ex in r.get("exemplars", [])
+                        ],
+                    })
+    total_aa_rows += len(bb_rows)
+    (aa_dir / "BACKBONE.json").write_text(
+        json.dumps(bb_rows, separators=(",", ":")), encoding="utf-8"
+    )
 
     # 3. Sharded dual-residue bridging JSONs per first amino acid
     total_pair_rows = 0

@@ -99,7 +99,7 @@ def _process_one_mmcif(cif_path_str: str) -> tuple[str, list[dict]]:
                 contact_atom_idxs=inter.ligand_atom_idxs,
                 frame_origin=inter.frame_origin,
                 frame_rot=inter.frame_rot,
-                include_3d=(inter.part == "sidechain"),
+                include_3d=(inter.part in ("sidechain", "backbone_N", "backbone_O")),
             )
             for fr in frags:
                 rows.append({

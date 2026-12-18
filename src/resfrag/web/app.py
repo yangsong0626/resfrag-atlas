@@ -88,6 +88,11 @@ _INDEX_HTML = """<!doctype html>
   .cat-polar { border-top:3px solid #34d399; }
   .cat-hydrophobic { border-top:3px solid #fbbf24; }
   .cat-special { border-top:3px solid #94a3b8; }
+  .cat-backbone { border-top:3px solid #2dd4bf; background:linear-gradient(135deg,#1e293b,#0f2937); }
+  .bb-bar { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+  .bb-btn { background:linear-gradient(135deg,#1e293b,#0f2937); border:1px solid #2dd4bf; border-radius:8px; padding:8px 14px; cursor:pointer; color:var(--text); display:flex; align-items:center; gap:10px; font-size:13px; transition:.15s; }
+  .bb-btn:hover { transform:translateY(-1px); box-shadow:0 0 0 2px rgba(45,212,191,.3); }
+  .bb-btn.active { border-color:var(--accent); box-shadow:0 0 0 2px rgba(56,189,248,.45); }
   .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--card); padding:12px 14px; border-radius:10px; border:1px solid var(--border); margin-bottom:18px; }
   .controls label { font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
   .controls select, .controls input { background:#0f172a; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:13px; }
@@ -143,13 +148,22 @@ _INDEX_HTML = """<!doctype html>
 
 <main>
   <section id="viewSingle">
+    <div class="bb-bar">
+      <button class="bb-btn" id="btnBackbone" onclick="selectBackbone()">
+        <strong style="color:#2dd4bf">BACKBONE (N–H / C=O)</strong>
+        <span id="bbHitsSub" style="font-size:11px;color:var(--muted)">All 20 AAs pooled</span>
+      </button>
+      <span style="font-size:12px;color:var(--muted)">Click BACKBONE for universal peptide-backbone / hinge binders, or select any amino acid below (includes both sidechain &amp; backbone hits):</span>
+    </div>
     <div class="aa-grid" id="aaGrid"></div>
     <div class="controls">
       <label>Part
         <select id="partSel" onchange="loadLookup()">
-          <option value="sidechain" selected>Sidechain</option>
-          <option value="backbone_N">Backbone N (HBD)</option>
-          <option value="backbone_O">Backbone O (HBA)</option>
+          <option value="all" selected>All (Sidechain + Backbone)</option>
+          <option value="sidechain">Sidechain Only</option>
+          <option value="backbone">Backbone (N + O)</option>
+          <option value="backbone_N">Backbone N (HBD → Lig HBA)</option>
+          <option value="backbone_O">Backbone O (HBA → Lig HBD/XB)</option>
         </select>
       </label>
       <label>Interaction
@@ -347,6 +361,9 @@ async function init() {
   document.getElementById('dbMeta').textContent =
     `PDBs: ${m.unique_pdbs||0} | 30% Clusters: ${m.unique_clusters||0} | Fragments: ${m.unique_fragments||0} | Dual-Residue Bridges: ${m.pair_buckets||0}`;
   for (const r of (ov.amino_acids||[])) aaCounts[r.residue] = r.druglike_cluster_hits;
+  const bbSum = ov.backbone_summary || {};
+  document.getElementById('bbHitsSub').textContent =
+    `${Number(bbSum.druglike_cluster_hits||0).toLocaleString()} hits · ${Number(bbSum.unique_building_blocks||0).toLocaleString()} fragments`;
 
   const grid = document.getElementById('aaGrid');
   const p1 = document.getElementById('pairR1');
@@ -356,13 +373,30 @@ async function init() {
     const b = document.createElement('button');
     b.className = `aa-btn cat-${cat}` + (code===selectedAA?' active':'');
     b.dataset.aa = code;
-    b.innerHTML = `<div class="code">${code}</div><div class="sub">${aaCounts[code]||0} hits</div>`;
-    b.onclick = () => { selectedAA = code; document.querySelectorAll('.aa-btn').forEach(x=>x.classList.toggle('active', x.dataset.aa===code)); loadLookup(); };
+    b.innerHTML = `<div class="code">${code}</div><div class="sub">${Number(aaCounts[code]||0).toLocaleString()} hits</div>`;
+    b.onclick = () => {
+      selectedAA = code;
+      document.getElementById('btnBackbone').classList.remove('active');
+      document.querySelectorAll('.aa-btn').forEach(x=>x.classList.toggle('active', x.dataset.aa===code));
+      if (code === 'GLY' && document.getElementById('partSel').value === 'sidechain') {
+        document.getElementById('partSel').value = 'backbone';
+      }
+      loadLookup();
+    };
     grid.appendChild(b);
     p1.add(new Option(code, code, code==='ARG', code==='ARG'));
     p2.add(new Option(code, code, code==='TYR', code==='TYR'));
     smR.add(new Option(code, code, code==='ARG', code==='ARG'));
   });
+  loadLookup();
+}
+
+function selectBackbone() {
+  selectedAA = 'BACKBONE';
+  document.getElementById('btnBackbone').classList.add('active');
+  document.querySelectorAll('.aa-btn').forEach(x=>x.classList.remove('active'));
+  const ps = document.getElementById('partSel');
+  if (ps.value === 'sidechain' || ps.value === 'all') ps.value = 'backbone';
   loadLookup();
 }
 
@@ -629,9 +663,10 @@ async function loadLookup() {
     const cstr = (r.contact_atom_idxs||[]).join(',');
     const ex = (r.exemplars||[])[0];
     const exLink = ex ? `<a class="btn-sm" target="_blank" href="https://www.rcsb.org/structure/${ex.pdb_id}">${ex.pdb_id}:${ex.ligand_ccd} (${Number(ex.resolution||0).toFixed(2)}A)</a>` : '';
+    const partTag = r.part === 'sidechain' ? '' : `${r.part} · `;
     return `<div class="card">
       <div class="svg-wrap">
-        <span class="badge">${r.interaction_type}</span>
+        <span class="badge">${partTag}${r.interaction_type}</span>
         <img src="/api/svg?smiles=${encodeURIComponent(r.attachment_smiles)}&contacts=${encodeURIComponent(cstr)}" alt="${r.smiles}" />
       </div>
       <div class="body">
@@ -757,7 +792,7 @@ async function loadExemplarScene(idx) {
     frag_smiles: ctx.fragSmiles,
     part: ctx.part,
     itype: ctx.itype,
-    res_name: ctx.residue,
+    res_name: (ex.residue && ex.residue !== 'BACKBONE') ? ex.residue : (ctx.residue !== 'BACKBONE' ? ctx.residue : ''),
   };
   if (ctx.res2) {
     paramsObj.res2 = ctx.res2;

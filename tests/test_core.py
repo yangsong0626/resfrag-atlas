@@ -138,6 +138,13 @@ def test_pilot_db_queries_and_web_api() -> None:
     asp = eng.lookup_residue_fragments("ASP", min_nr_clusters=2, top_k=5)
     assert len(asp) > 0
 
+    bb = eng.lookup_residue_fragments("BACKBONE", part="backbone", min_nr_clusters=1, top_k=5)
+    assert len(bb) > 0
+    assert all(r["part"] in ("backbone_N", "backbone_O") for r in bb)
+
+    gly_all = eng.lookup_residue_fragments("GLY", part="all", min_nr_clusters=1, top_k=5)
+    assert isinstance(gly_all, list)
+
     pairs = eng.lookup_residue_pair_fragments("ARG", "TYR", min_nr_clusters=1, top_k=5)
     assert isinstance(pairs, list)
 

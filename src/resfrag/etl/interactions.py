@@ -134,10 +134,18 @@ def extract_ligand_features(mol: Chem.Mol) -> LigandFeatures:
     )
 
 
-def build_residue_local_frame(res: ProteinResidue3D) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-    """Build a right-handed orthonormal local coordinate frame (origin, 3x3 rot) for a residue."""
-    chem = AMINO_ACID_CHEM[res.res_name]
-    a0, a1, a2 = chem.frame_atoms
+def build_residue_local_frame(
+    res: ProteinResidue3D,
+    part: str = "sidechain",
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Build a right-handed orthonormal local coordinate frame (origin, 3x3 rot) for sidechain or backbone."""
+    if part == "backbone_N":
+        a0, a1, a2 = "N", "CA", "C"
+    elif part == "backbone_O":
+        a0, a1, a2 = "O", "C", "CA"
+    else:
+        chem = AMINO_ACID_CHEM[res.res_name]
+        a0, a1, a2 = chem.frame_atoms
     if a0 not in res.atoms or a1 not in res.atoms or a2 not in res.atoms:
         return None, None
     p0, p1, p2 = res.atoms[a0], res.atoms[a1], res.atoms[a2]
@@ -177,9 +185,17 @@ def detect_interactions(
 
     for res in cpx.nearby_residues:
         chem = AMINO_ACID_CHEM[res.res_name]
-        origin, rot = build_residue_local_frame(res)
+        sc_origin, sc_rot = build_residue_local_frame(res, "sidechain")
+        bbn_origin, bbn_rot = build_residue_local_frame(res, "backbone_N")
+        bbo_origin, bbo_rot = build_residue_local_frame(res, "backbone_O")
 
         def _add(part: str, itype: str, atom_idxs: tuple[int, ...], dist: float, angle: Optional[float] = None) -> None:
+            if part == "backbone_N":
+                fo, fr = bbn_origin, bbn_rot
+            elif part == "backbone_O":
+                fo, fr = bbo_origin, bbo_rot
+            else:
+                fo, fr = sc_origin, sc_rot
             results.append(
                 DetectedInteraction(
                     residue=res.res_name,
@@ -191,8 +207,8 @@ def detect_interactions(
                     ligand_atom_idxs=tuple(sorted(set(atom_idxs))),
                     distance=round(float(dist), 3),
                     angle=round(float(angle), 2) if angle is not None else None,
-                    frame_origin=origin,
-                    frame_rot=rot,
+                    frame_origin=fo,
+                    frame_rot=fr,
                 )
             )
 
