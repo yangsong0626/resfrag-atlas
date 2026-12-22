@@ -25,7 +25,6 @@ from rdkit import Chem
 
 from resfrag.data.amino_acids import AMINO_ACID_CHEM
 from resfrag.data.artifacts import is_artifact_ccd
-from resfrag.etl.interactions import build_residue_local_frame
 from resfrag.etl.structure_prep import ProteinResidue3D, _residue_heavy_atoms
 from resfrag.fetch.rcsb_client import RCSB_MMCIF_URL
 from resfrag.query.engine import ResFragQueryEngine

@@ -246,4 +246,22 @@ def test_v2_metal_water_and_covalent_detectors() -> None:
     assert ("CYS", "Covalent") in itypes
 
 
+def test_mcp_server_registers_all_8_tools() -> None:
+    import resfrag.mcp_server as m
+
+    tools = set(m.mcp._tool_manager._tools.keys())
+    expected = {
+        "lookup_residue_fragments",
+        "find_interaction_bioisosteres",
+        "suggest_fragments_for_pocket",
+        "get_3d_interaction_exemplars",
+        "explain_fragment_preference",
+        "lookup_residue_pair_fragments",
+        "analyze_pocket_3d",
+        "match_exit_vector",
+    }
+    assert tools == expected
+
+
+
 
